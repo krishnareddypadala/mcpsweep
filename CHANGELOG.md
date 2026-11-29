@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.1.0](https://github.com/krishnareddypadala/mcpsweep/compare/v1.0.1...v1.1.0) (2026-11-29)
+
+
+### Features
+
+* paginate listings, enumerate legacy HTTP+SSE, and stream large sweeps ([#17](https://github.com/krishnareddypadala/mcpsweep/issues/17)) ([ac49ce5](https://github.com/krishnareddypadala/mcpsweep/commit/ac49ce5b38b0257dbba610e7b344735f779c4b87))
+
+
+### Bug Fixes
+
+* 1.0.2 scan robustness, false positives, and CLI/report bugs ([#15](https://github.com/krishnareddypadala/mcpsweep/issues/15)) ([7540484](https://github.com/krishnareddypadala/mcpsweep/commit/754048464cfaad72343d86b8c6edafffb797268a))
+
 ## [1.0.1](https://github.com/krishnareddypadala/mcpsweep/compare/v1.0.0...v1.0.1) (2026-11-07)
 
 
