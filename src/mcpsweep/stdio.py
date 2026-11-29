@@ -17,7 +17,8 @@ import subprocess
 import threading
 import time
 
-from .scanner import MCPEndpoint, POISON_RE, PROTOCOL_VERSION, _analyze_tool, _score
+from .scanner import (MCPEndpoint, POISON_RE, PROTOCOL_VERSION, _analyze_tool, _score,
+                      _server_identity, _capability_names, _instructions_text)
 
 
 def _resolve_argv(spec):
@@ -127,43 +128,52 @@ def probe_stdio(spec, timeout=20.0, full=False, deep=False):
         if not isinstance(init, dict) or not isinstance(init.get("result"), dict):
             return None
         res = init["result"]
-        si = res.get("serverInfo", {}) or {}
-        instr = (res.get("instructions") or "").replace("\n", " ").strip()
+        name, ver = _server_identity(res.get("serverInfo"))
+        instr = _instructions_text(res.get("instructions"))
+        proto = res.get("protocolVersion", "?")
         ep = MCPEndpoint(
             url=f"stdio://{display}", host="(local)", port=0, path="", scheme="stdio",
-            transport="stdio", server_name=si.get("name", "?"),
-            server_version=si.get("version", "?"), protocol=res.get("protocolVersion", "?"),
-            capabilities=list((res.get("capabilities") or {}).keys()),
-            instructions=instr, instructions_poisoned=bool(POISON_RE.search(instr)),
+            transport="stdio", server_name=name, server_version=ver,
+            protocol=proto if isinstance(proto, str) else "?",
+            capabilities=_capability_names(res.get("capabilities")),
+            instructions=instr, instructions_poisoned=bool(instr and POISON_RE.search(instr)),
         )
         ep.command = argv
-        ep.findings.append("stdio server executes local code - supply-chain risk (MCP04)")
+        ep.add_finding("discovery", "stdio server executes local code - supply-chain risk (MCP04)")
 
         cli.notify("notifications/initialized")
-        tl = cli.request("tools/list", {}, 2)
-        raw_tools = (tl or {}).get("result", {}).get("tools", []) if tl else []
+
+        def _listed(msg, key):
+            result = msg.get("result") if isinstance(msg, dict) else None
+            items = result.get(key) if isinstance(result, dict) else None
+            return items if isinstance(items, list) else []
+
+        raw_tools = [t for t in _listed(cli.request("tools/list", {}, 2), "tools") if isinstance(t, dict)]
         for t in raw_tools:
-            ep.tools.append(_analyze_tool(t))
+            info = _analyze_tool(t)
+            if info is not None:
+                ep.tools.append(info)
         if deep:
             from . import deep as _deep
             names = {t.get("name", "") for t in raw_tools}
             for ti, raw in zip(ep.tools, raw_tools):
                 ti.param_vulns = _deep.analyze_params(raw, ti.tags)
                 for pv in ti.param_vulns:
-                    ep.findings.append(f"{pv['class']}: {ti.name}({pv['param']}) - {pv['why']}")
+                    ep.add_finding(pv["class"],
+                                   f"{pv['class']}: {ti.name}({pv['param']}) - {pv['why']}")
                 am = _deep.analyze_annotations(raw, ti.name, ti.tags)
                 if am:
-                    ep.findings.append("annotation-mismatch: " + am)
+                    ep.add_finding("annotation-mismatch", "annotation-mismatch: " + am)
                 cd = _deep.confused_deputy(ti.name, ti.description, names)
                 if cd:
-                    ep.findings.append("confused-deputy: " + cd)
+                    ep.add_finding("confused-deputy", "confused-deputy: " + cd)
         if full:
-            rl = cli.request("resources/list", {}, 3)
             ep.resources = [r.get("uri", r.get("name", "?"))
-                            for r in ((rl or {}).get("result", {}).get("resources", []) if rl else [])]
-            pl = cli.request("prompts/list", {}, 4)
+                            for r in _listed(cli.request("resources/list", {}, 3), "resources")
+                            if isinstance(r, dict)]
             ep.prompts = [p.get("name", "?")
-                          for p in ((pl or {}).get("result", {}).get("prompts", []) if pl else [])]
+                          for p in _listed(cli.request("prompts/list", {}, 4), "prompts")
+                          if isinstance(p, dict)]
         _score(ep)
         return ep
     finally:

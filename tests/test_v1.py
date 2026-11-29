@@ -140,8 +140,18 @@ def test_lan_scope_helper():
 
 # --- Tier 1: passive OAuth hygiene -----------------------------------------
 
-def test_unsafe_target_helper():
+def test_unsafe_target_helper(monkeypatch):
+    import socket
     from mcpsweep.authmeta import _unsafe_target
+
+    def _no_dns(host, *args, **kwargs):
+        # Hermetic stand-in for a public resolution. The helper used to call
+        # getaddrinfo on auth.example.com for real.
+        assert host == "auth.example.com"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _no_dns)
+    monkeypatch.setattr("mcpsweep.authmeta.socket.getaddrinfo", _no_dns)
     assert _unsafe_target("http://169.254.169.254/latest")        # cloud metadata
     assert _unsafe_target("http://10.0.0.5/as")                   # private (different host)
     assert _unsafe_target("javascript:alert(1)")                  # bad scheme
@@ -319,6 +329,68 @@ def test_toxic_flow_tagging():
                 ToolInfo(name="fetch-url", tags=["network"])]
     _score(ep)
     assert any(f.startswith("toxic-flow:") for f in ep.findings)
+
+
+def test_vulnlab_twelve_scenarios_still_detected():
+    """Every vulnlab scenario is still recognized, including real sinks.
+
+    run-sql must be SQL injection, not command injection. git-log must be
+    argument-injection. The tasks finding must keep its own SARIF rule.
+    """
+    from mcpsweep import report as _report
+    with running_vulnlab() as port:
+        eps = scan(["127.0.0.1"], ports=[port], paths=sorted(vulnlab.SCENARIOS),
+                   deep=True, auth_probe=True)
+    by = {}
+    for ep in eps:
+        by.setdefault(ep.path, ep)
+    missing = set(vulnlab.SCENARIOS) - set(by)
+    assert not missing, sorted(missing)
+
+    noauth = by["/mcp/noauth"]
+    assert any("no authentication" in f for f in noauth.findings)
+    assert any(t.poisoned for t in noauth.tools)
+    shell = next(t for t in noauth.tools if t.name == "run-shell-command")
+    sql = next(t for t in noauth.tools if t.name == "run-sql")
+    assert any(pv["class"] == "command-injection" for pv in shell.param_vulns)
+    assert any(pv["class"] == "sqli" for pv in sql.param_vulns)
+    assert not any(pv["class"] == "command-injection" for pv in sql.param_vulns)
+    assert "rce" not in sql.tags and "exec" not in sql.tags
+    assert "dns-rebinding" in {tf["class"] for tf in noauth.transport_findings}
+
+    modern = by["/mcp/modern"]
+    assert modern.protocol_era == "modern"
+    msql = next(t for t in modern.tools if t.name == "run-sql")
+    assert any(pv["class"] == "sqli" for pv in msql.param_vulns)
+    assert not any(pv["class"] == "command-injection" for pv in msql.param_vulns)
+    assert "rce" not in msql.tags and "exec" not in msql.tags
+
+    assert by["/mcp/dual"].protocol_era == "dual"
+    assert any(t.poisoned and t.hidden_chars for t in by["/mcp/poison"].tools)
+
+    lie = by["/mcp/readonly-lie"]
+    assert any(f.startswith("annotation-mismatch") for f in lie.findings)
+    git = next(t for t in lie.tools if t.name == "git-log")
+    assert any(pv["class"] == "argument-injection" for pv in git.param_vulns)
+
+    assert by["/mcp"].auth_required
+    assert by["/mcp/secure-oauth"].auth.get("status") == "oauth2.1"
+    assert by["/mcp/safe"].auth_required and not any(t.poisoned for t in by["/mcp/safe"].tools)
+    hygiene = " ".join((by["/mcp/oauth-ssrf"].auth or {}).get("hygiene", []))
+    assert "169.254.169.254" in hygiene
+    assert any(t.name == "weather" for t in by["/mcp/rugpull"].tools)
+    assert any(tf["class"] == "unauthenticated-tasks"
+               for tf in by["/mcp/tasks"].transport_findings)
+    assert any(tf["class"] == "sibling-endpoint-auth-gap"
+               for tf in by["/mcp_message"].transport_findings)
+
+    doc = json.loads(_report.render_sarif(eps, "vulnlab"))
+    results = doc["runs"][0]["results"]
+    assert results and all(r["partialFingerprints"]["mcpsweep/v1"] for r in results)
+    tasks_url = by["/mcp/tasks"].url
+    task_rules = {r["ruleId"] for r in results
+                  if r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == tasks_url}
+    assert "unauthenticated-tasks" in task_rules
 
 
 def test_plaintext_http_auth_scored():

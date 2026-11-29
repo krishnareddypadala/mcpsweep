@@ -8,10 +8,25 @@ verified exploitation - each additive, opt-in, and independently shippable.
 0.3.1 dedup → 0.4.0 stdio → 0.5.0 oauth → 0.6.0 deep → 0.7.0 baseline → 0.8.0 active
 ```
 
-> **Status: ✅ all shipped.** Every feature below is implemented, tested, and merged
-> on `master` (`stdio.py`, `authmeta.py`, `deep.py`, `policy.py`, `active.py`).
-> Because 0.3.0 was never published, they ship together in the first PyPI release.
-> This document is kept as the design record.
+> **Status: the five features shipped, with gaps.** stdio, OAuth metadata,
+> deep analysis, baselines, and `--active` are implemented
+> (`stdio.py`, `authmeta.py`, `deep.py`, `policy.py`, `active.py`).
+> The items below marked **not implemented** were in this design and are not in
+> the code. This document is the design record plus that leftover list.
+
+### Not implemented
+
+These were specified below and are **not done**:
+
+- **Template injection** on brace-templated parameters (0.6.0). Path/URL/SQL/command/argument sinks are classified; a ``{`` template in a parameter is not its own class.
+- **`idempotentHint` / `openWorldHint` contradictions** (0.6.0). Annotation checks cover `destructiveHint` and `readOnlyHint` only.
+- **Entropy-based secret detection** in resource bodies (0.6.0). Contents are scanned with regexes only.
+- **Reading templated resources.** `resources/templates/list` is classified, but templates are not expanded with benign values and fetched.
+- **Oversized / over-broad resource findings** (0.6.0). `--deep-max-bytes` caps the read; crossing the cap is not itself a finding.
+- **Inter-call rate limit** in `--active` (0.8.0). There is a call cap and no delay between calls.
+- **Tier-2 injection check** that plants a benign marker and reads it back (0.8.0). Tier 2 calls more tools; it does not plant a marker.
+- **Separate "ACTIVE FINDINGS" report section** (0.8.0). Verified results are inline findings prefixed `ACTIVE:`, and also `active_findings`.
+- **A second acknowledgement for `--active-all`** (0.8.0). `--active-all` uses the same `--i-have-authorization` gate as `--active`.
 
 > Effort and LOC are planning estimates, not commitments.
 
@@ -158,23 +173,25 @@ concrete vulnerability classes - not just "this description looks poisoned," but
 - **Parameter sinks** - each `inputSchema` property classified: free-form string
   on an rce/exec tool → command-injection; on sql/query → SQLi; a `path/file/dir`
   param with no enum → path-traversal/LFI; a `url/uri/host` param → SSRF;
-  brace-templated → template injection.
+  a free-form CLI `args` parameter with no pattern → argument-injection.
+  **Not implemented:** brace-templated parameters as their own template-injection class.
 - **Resource URIs** - `file://` and config/secret paths (`.env`, `id_rsa`,
   `.git`, `/etc`) → sensitive-file exposure; templated URIs (`{path}`) →
   traversal/SSRF surface.
 - **Prompt templates** - arguments interpolated into the prompt → prompt-injection
   surface.
-- **Annotation trust** - MCP tool hints (`readOnlyHint`, `destructiveHint`,
-  `idempotentHint`, `openWorldHint`) contradicting name/tags (e.g.
-  `destructiveHint:false` on `delete-*`) → "annotation misrepresents behaviour".
+- **Annotation trust** - MCP tool hints contradicting name/tags (e.g.
+  `destructiveHint:false` on `delete-*`, `readOnlyHint:true` on a write)
+  → "annotation misrepresents behaviour".
+  **Not implemented:** `idempotentHint` and `openWorldHint` checks.
 - **Confused deputy** - a tool description that instructs calling *another* tool.
 
 **Deep read** (opt-in `--read-resources`) - fetch resource bodies via
-`resources/read` (templates expanded with **benign** values only - never attack
-payloads), then scan content for: secrets / credentials / PII (regex + entropy);
-embedded prompt-injection payloads (stored injection); sensitive-file disclosure
-& over-broad / oversized resources. Strictly reads resources - still never
-`tools/call`.
+`resources/read` (still never `tools/call`), then scan content for secrets /
+credentials / PII (regex) and embedded prompt-injection payloads.
+**Not implemented:** expanding templates with benign values before reading them,
+entropy scoring, and a finding for over-broad or oversized resources (the byte
+cap stops the read; it is not itself a finding).
 
 **CLI**
 
@@ -274,23 +291,26 @@ heavily gated - trades the strict read-only guarantee for verified findings.
 - **Tier 1 `--active`** - calls only *safe-read* tools (name ∈ get/list/read/lookup
   **and** tags ∩ {write,rce,exec,money,destructive} = ∅). Requires
   `--i-have-authorization`.
-- **Tier 2 `--active-all`** - may call any tool. Labs only; second ack.
+- **Tier 2 `--active-all`** - may call any tool. Labs only.
+  **Not implemented:** a second acknowledgement distinct from `--i-have-authorization`.
 
 **Checks** - **BOLA/IDOR** (call an id-taking safe-read tool with the given value
 + neighbours; distinct records without auth ⇒ confirmed, differing responses as
-evidence); **secret/PII exposure** (scan real output against regexes);
-**injection** (Tier 2: plant a benign marker via a write tool, read it back).
+evidence); **secret/PII exposure** (scan real output against regexes).
+**Not implemented:** Tier-2 injection (plant a benign marker via a write tool
+and read it back).
 
 **Controls**
 
 | Flag | Effect |
 |---|---|
-| `--active-max-calls N` | Hard cap (default 20) + inter-call rate limit. |
+| `--active-max-calls N` | Hard cap (default 20). **Not implemented:** an inter-call rate limit. |
 | `--active-dry-run` | Print exactly what *would* be called - calls nothing. |
 | `--active-log f` | Full audit trail: every request + response to file. |
 
-**Output** - a separate "ACTIVE FINDINGS (verified)" section, never mixed with
-passive heuristics; each carries the actual request/response evidence.
+**Output** - verified hits are inline findings prefixed `ACTIVE:` plus
+`active_findings` (tool, class, evidence). **Not implemented:** a separate
+"ACTIVE FINDINGS (verified)" section that is never mixed with passive heuristics.
 
 **Tests** - local server with a BOLA-able get-by-id tool → assert confirmed.
 **Critical guard test:** without `--active`, assert *zero* `tools/call` requests

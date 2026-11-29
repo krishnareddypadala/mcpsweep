@@ -83,9 +83,10 @@ def _get_json(url, proxy, timeout, insecure):
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         handlers.append(urllib.request.HTTPSHandler(context=ctx))
+    from .scanner import DEFAULT_MAX_BODY, _read_bounded
     try:
         with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8", "replace"))
+            return json.loads(_read_bounded(r, DEFAULT_MAX_BODY).decode("utf-8", "replace"))
     except Exception:
         return None
 
