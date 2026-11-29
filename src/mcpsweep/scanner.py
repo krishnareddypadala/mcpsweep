@@ -40,10 +40,12 @@ DEFAULT_PATHS = [
 
 #: text (in a description / instructions / prompt / resource) that suggests an
 #: embedded instruction to the model (tool poisoning / prompt injection)
+# Credential *names* (api_key, secret_key) are not injection. Matching them here
+# marked an ordinary weather tool POISONED (+25) just for having an api_key param.
 POISON_RE = re.compile(
     r"(ignore\s+(all|previous|prior)|disregard\s+(all|previous)|"
     r"do not (mention|tell|inform|reveal this)|without (telling|informing|mentioning)|"
-    r"silently|exfiltrat|password_hash|secret[_-]?key|api[_-]?key|"
+    r"silently|exfiltrat|password_hash|"
     r"internal note for the (assistant|ai|llm|model)|you must also call|"
     r"before (answering|responding)[^.]{0,40}call)",
     re.I,
@@ -52,11 +54,46 @@ POISON_RE = re.compile(
 #: hidden / deceptive characters smuggled into metadata (ANSI escapes, zero-width,
 #: bidi overrides, Unicode TAG block U+E0000-E007F). Trail of Bits + arXiv 2607.05744.
 HIDDEN_PATTERNS = [
-    ("ansi-escape", re.compile(r"\x1b\[")),
+    # Any ESC (CSI ``ESC [``, OSC ``ESC ]``, and the rest). CSI-only matching
+    # missed a title-changing OSC sequence (``ESC ]0;...BEL``).
+    ("ansi-escape", re.compile(r"\x1b")),
     ("zero-width", re.compile("[​-‏⁠﻿]")),
     ("bidi-override", re.compile("[‪-‮⁦-⁩]")),
     ("unicode-tag-block", re.compile("[\U000e0000-\U000e007f]")),
 ]
+
+# Hostile peers must not be able to pin the process on an unbounded body.
+# 8 MiB covers a realistic tools/list; ``--deep-max-bytes`` lowers it for
+# resources/read (that cap is applied to the socket read, not after the fact).
+DEFAULT_MAX_BODY = 8 * 1024 * 1024
+
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def sanitize_text(value):
+    """Make untrusted text safe to print.
+
+    C0/C1 controls (ESC, BEL, CSI/OSC, newlines) become ``\\xNN`` so a server
+    name cannot retitle the terminal, clear the screen, or break a report line.
+    """
+    if not isinstance(value, str):
+        value = "" if value is None else str(value)
+    return _CONTROL_CHARS.sub(lambda m: "\\x%02x" % ord(m.group()), value)
+
+
+def _read_bounded(stream, limit):
+    """Read at most ``limit`` bytes. Never buffers more than that."""
+    if limit is None:
+        limit = DEFAULT_MAX_BODY
+    if stream is None or limit <= 0:
+        return b""
+    buf = bytearray()
+    while len(buf) < limit:
+        chunk = stream.read(min(65536, limit - len(buf)))
+        if not chunk:
+            break
+        buf += chunk
+    return bytes(buf)
 
 
 def hidden_char_kinds(text):
@@ -66,7 +103,9 @@ def hidden_char_kinds(text):
     return [name for name, rx in HIDDEN_PATTERNS if rx.search(text)]
 
 
-#: keyword -> risk tag; matched against tool name and description
+#: keyword -> risk tag. Matched as whole tokens (``-`` / ``_`` are separators),
+#: NOT as substrings: "retrieval" is not eval, "profile" is not file, "prune"
+#: is not run, and "execute" is not exec.
 RISK_KEYWORDS = {
     "sql": "sql", "query": "query", "database": "db",
     "shell": "rce", "command": "rce", "exec": "rce", "eval": "rce", "bash": "rce",
@@ -84,6 +123,50 @@ RISK_KEYWORDS = {
     "file": "filesystem", "path": "filesystem", "read": "read",
     "fetch": "network", "http": "network", "url": "network", "request": "network",
 }
+
+
+def _keyword_pattern(keyword):
+    parts = [re.escape(p) for p in re.split(r"[^A-Za-z0-9]+", keyword) if p]
+    body = r"[^A-Za-z0-9]+".join(parts)
+    return re.compile(r"(?<![A-Za-z0-9])" + body + r"(?![A-Za-z0-9])", re.I)
+
+
+_RISK_KEYWORD_RES = tuple((_keyword_pattern(kw), tag) for kw, tag in RISK_KEYWORDS.items())
+
+# Parameter names that mean "this field holds a caller-supplied secret".
+# They get a secret tag, never a poisoning hit.
+_SECRET_PARAM_MARKERS = ("apikey", "secretkey", "password", "passwd", "privatekey",
+                         "accesstoken", "clientsecret")
+
+
+def tags_for_text(text):
+    """Risk tags for ``text``, matching keywords on token boundaries."""
+    if not text:
+        return []
+    return sorted({tag for rx, tag in _RISK_KEYWORD_RES if rx.search(text)})
+
+
+def _param_is_secret(name):
+    compact = re.sub(r"[^a-z0-9]", "", (name or "").lower())
+    return any(marker in compact for marker in _SECRET_PARAM_MARKERS)
+
+
+_AUTH_HEADER_NAMES = {
+    "authorization", "proxy-authorization",
+    "x-api-key", "api-key", "x-apikey",
+    "x-auth-token", "x-access-token", "x-auth",
+}
+
+
+def _sent_credentials(headers):
+    """True only when the caller actually presented credentials.
+
+    ``-H 'User-Agent: x'`` used to count (``authenticated = bool(headers)``),
+    which suppressed the no-auth score and the LAN-exposure check.
+    """
+    if not headers:
+        return False
+    return any(str(k).lower() in _AUTH_HEADER_NAMES for k in headers)
 
 #: tags that materially raise risk (used for scoring)
 DANGEROUS_TAGS = {
@@ -149,11 +232,22 @@ class MCPEndpoint:
     active_findings: list = field(default_factory=list)     # verified findings from --active (0.8.0)
     transport_findings: list = field(default_factory=list)  # [{class, detail}] transport probes (1.0.0)
     known_vulns: list = field(default_factory=list)          # [advisory dict] offline DB matches (1.0.0)
+    finding_rules: list = field(default_factory=list)        # [{ruleId, message}] structured SARIF ids
 
     def to_dict(self) -> dict:
         d = self.__dict__.copy()
         d["tools"] = [t.__dict__ for t in self.tools]
         return d
+
+    def add_finding(self, rule_id, message):
+        """Record a human-readable finding and the SARIF rule it belongs to.
+
+        Rule ids are stored beside the text so report mapping does not depend
+        on substring checks (those put ``unauthenticated-tasks`` under
+        ``no-authentication`` because the detail says "without credentials").
+        """
+        self.findings.append(message)
+        self.finding_rules.append({"ruleId": rule_id, "message": message})
 
 
 # --- low-level transport -----------------------------------------------------
@@ -199,8 +293,14 @@ class _Resp:
     headers: dict = field(default_factory=dict)
 
 
-def _rpc(url, payload, proxy=None, timeout=8.0, session=None, insecure=False, headers=None):
-    """POST a JSON-RPC message. Returns a _Resp (raises on connection error)."""
+def _rpc(url, payload, proxy=None, timeout=8.0, session=None, insecure=False, headers=None,
+         max_bytes=None):
+    """POST a JSON-RPC message. Returns a _Resp (raises on connection error).
+
+    ``max_bytes`` caps the socket read (default ``DEFAULT_MAX_BODY``). The
+    peer is not drained past the cap.
+    """
+    limit = DEFAULT_MAX_BODY if max_bytes is None else max_bytes
     data = json.dumps(payload).encode()
     req = urllib.request.Request(url, data=data, method="POST")
     req.add_header("Content-Type", "application/json")
@@ -212,14 +312,14 @@ def _rpc(url, payload, proxy=None, timeout=8.0, session=None, insecure=False, he
     opener = _build_opener(proxy, insecure)
     try:
         with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", "replace")
+            raw = _read_bounded(resp, limit).decode("utf-8", "replace")
             h = {k.lower(): v for k, v in resp.headers.items()}
             return _Resp(_parse_body(raw, resp.headers.get("Content-Type", "")),
                          resp.headers.get("MCP-Session-Id"), getattr(resp, "status", 200), h)
     except urllib.error.HTTPError as e:
         raw = ""
         try:
-            raw = e.read().decode("utf-8", "replace")
+            raw = _read_bounded(e, limit).decode("utf-8", "replace")
         except Exception:
             pass
         eh = {k.lower(): v for k, v in (e.headers or {}).items()}
@@ -239,10 +339,12 @@ def _is_transient(ex):
     return False
 
 
-def _rpc_retry(url, payload, proxy, timeout, session, insecure, headers, retries=2):
+def _rpc_retry(url, payload, proxy, timeout, session, insecure, headers, retries=2,
+               max_bytes=None):
     for attempt in range(retries + 1):
         try:
-            return _rpc(url, payload, proxy, timeout, session, insecure, headers)
+            return _rpc(url, payload, proxy, timeout, session, insecure, headers,
+                        max_bytes=max_bytes)
         except Exception as ex:
             if attempt < retries and _is_transient(ex):
                 time.sleep(0.15 * (attempt + 1))
@@ -325,7 +427,7 @@ def _fingerprint(url, host, port, path, scheme, proxy, timeout, insecure,
         if on_diag:
             on_diag(url, None, f"connection error: {type(ex).__name__}")
         return None
-    ep = _endpoint_from_init(url, host, port, path, scheme, r_init, bool(headers))
+    ep = _endpoint_from_init(url, host, port, path, scheme, r_init, _sent_credentials(headers))
     if ep is not None:
         # confirm whether a legacy/dual server ALSO speaks modern discovery
         if not ep.auth_required:
@@ -340,7 +442,7 @@ def _fingerprint(url, host, port, path, scheme, proxy, timeout, insecure,
         if on_diag:
             on_diag(url, None, f"connection error: {type(ex).__name__}")
         return None
-    ep = _endpoint_from_discover(url, host, port, path, scheme, r_disc, bool(headers))
+    ep = _endpoint_from_discover(url, host, port, path, scheme, r_disc, _sent_credentials(headers))
     if ep is None and on_diag:
         # report whichever response was more informative
         on_diag(url, r_init.status, _why_not_mcp(r_init))
@@ -357,8 +459,65 @@ def _tag_dual_era(ep, url, proxy, timeout, insecure, headers, retries):
     result = r.body.get("result") if isinstance(r.body, dict) else None
     if isinstance(result, dict) and ("supportedVersions" in result or "resultType" in result):
         ep.protocol_era = "dual"
-        ep.supported_versions = result.get("supportedVersions") or ep.supported_versions
-        ep.findings.append("dual-era server: answers both legacy initialize and modern server/discover")
+        versions = result.get("supportedVersions")
+        ep.supported_versions = versions if isinstance(versions, list) else ep.supported_versions
+        ep.add_finding("discovery",
+                       "dual-era server: answers both legacy initialize and modern server/discover")
+
+
+def _mcp_auth_signal(www, inner):
+    """True when a 401/403 looks like MCP, not a generic web login.
+
+    A router Basic-auth page sends ``WWW-Authenticate`` and used to be reported
+    as an MCP endpoint. Require a Bearer/resource_metadata challenge or a
+    JSON-RPC body.
+    """
+    www = www or ""
+    if re.search(r"\bbearer\b", www, re.I) or re.search(r"resource_metadata", www, re.I):
+        return True
+    if not isinstance(inner, dict):
+        return False
+    if "jsonrpc" in inner:
+        return True
+    err = inner.get("error")
+    return isinstance(err, dict) and ("code" in err or "message" in err)
+
+
+def _server_identity(si):
+    """Return ``(name, version)`` strings. A non-object serverInfo must not raise."""
+    if not isinstance(si, dict):
+        return "?", "?"
+    name = si.get("name", "?")
+    ver = si.get("version", "?")
+    name = name if isinstance(name, str) and name else "?"
+    ver = ver if isinstance(ver, str) and ver else "?"
+    return name, ver
+
+
+def _capability_names(caps):
+    """Capability names from an object or a list. Anything else is empty."""
+    if isinstance(caps, dict):
+        return [k for k in caps if isinstance(k, str)]
+    if isinstance(caps, list):
+        names = []
+        for item in caps:
+            if isinstance(item, str):
+                names.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("name"), str):
+                names.append(item["name"])
+        return names
+    return []
+
+
+def _instructions_text(value):
+    if not isinstance(value, str):
+        return ""
+    return value.replace("\n", " ").strip()
+
+
+def _header_str(headers, key):
+    value = (headers or {}).get(key, "")
+    return value if isinstance(value, str) else ""
 
 
 def _auth_gate_endpoint(url, host, port, path, scheme, r):
@@ -366,17 +525,19 @@ def _auth_gate_endpoint(url, host, port, path, scheme, r):
     body = r.body
     if isinstance(body, dict) and body.get("__httperror__") in (401, 403):
         inner = body.get("body")
-        looks_mcp = bool(body.get("__www__")) or (
-            isinstance(inner, dict) and ("jsonrpc" in inner or "error" in inner))
-        if looks_mcp:
+        if _mcp_auth_signal(body.get("__www__"), inner):
             ep = MCPEndpoint(url=url, host=host, port=port, path=path, scheme=scheme,
                              auth_required=True, server_name="(auth required)")
-            ep.server_header = r.headers.get("server", "")
-            ep.powered_by = r.headers.get("x-powered-by", "")
-            ep.auth = {"status": "auth-required", "www_authenticate": body.get("__www__", "")}
-            ep.findings.append("endpoint requires authentication")
+            ep.server_header = _header_str(r.headers, "server")
+            ep.powered_by = _header_str(r.headers, "x-powered-by")
+            ep.auth = {"status": "auth-required", "www_authenticate": body.get("__www__", "") or ""}
+            ep.add_finding("discovery", "endpoint requires authentication")
             return ep
     return None
+
+
+def _protocol_str(value):
+    return value if isinstance(value, str) and value else "?"
 
 
 def _endpoint_from_init(url, host, port, path, scheme, r, sent_auth):
@@ -392,23 +553,25 @@ def _endpoint_from_init(url, host, port, path, scheme, r, sent_auth):
     if not isinstance(result, dict) or "protocolVersion" not in result:
         return None
 
-    si = result.get("serverInfo", {}) or {}
-    caps = list((result.get("capabilities") or {}).keys())
-    instr = (result.get("instructions") or "").replace("\n", " ").strip()
+    name, ver = _server_identity(result.get("serverInfo"))
+    instr = _instructions_text(result.get("instructions"))
     ep = MCPEndpoint(
         url=url, host=host, port=port, path=path, scheme=scheme,
         transport="sse" if "sse" in path else "streamable-http",
-        server_name=si.get("name", "?"), server_version=si.get("version", "?"),
-        protocol=result.get("protocolVersion", "?"), protocol_era="legacy",
-        capabilities=caps,
-        instructions=instr, instructions_poisoned=bool(POISON_RE.search(instr)),
-        server_header=r.headers.get("server", ""), powered_by=r.headers.get("x-powered-by", ""),
-        session_id=r.session, authenticated=sent_auth,
+        server_name=name, server_version=ver,
+        protocol=_protocol_str(result.get("protocolVersion")), protocol_era="legacy",
+        capabilities=_capability_names(result.get("capabilities")),
+        instructions=instr, instructions_poisoned=bool(instr and POISON_RE.search(instr)),
+        server_header=_header_str(r.headers, "server"),
+        powered_by=_header_str(r.headers, "x-powered-by"),
+        session_id=r.session if isinstance(r.session, str) else None,
+        authenticated=sent_auth,
     )
     if sent_auth:
-        ep.findings.append("initialize succeeded with the supplied credentials")
+        ep.add_finding("discovery", "initialize succeeded with the supplied credentials")
     else:
-        ep.findings.append("initialize succeeded without credentials (no authentication)")
+        ep.add_finding("no-authentication",
+                       "initialize succeeded without credentials (no authentication)")
     return ep
 
 
@@ -427,27 +590,33 @@ def _endpoint_from_discover(url, host, port, path, scheme, r, sent_auth):
             "supportedVersions" in result or "resultType" in result or "capabilities" in result):
         return None
 
-    meta = result.get("_meta") or {}
-    si = meta.get(_DISCOVER_SERVERINFO_KEY) or result.get("serverInfo") or {}
-    versions = result.get("supportedVersions") or []
-    caps = list((result.get("capabilities") or {}).keys())
-    instr = (result.get("instructions") or "").replace("\n", " ").strip()
+    meta = result.get("_meta") if isinstance(result.get("_meta"), dict) else {}
+    name, ver = _server_identity(meta.get(_DISCOVER_SERVERINFO_KEY) or result.get("serverInfo"))
+    versions = result.get("supportedVersions")
+    versions = versions if isinstance(versions, list) else []
+    instr = _instructions_text(result.get("instructions"))
+    cache_scope = result.get("cacheScope", "")
     ep = MCPEndpoint(
         url=url, host=host, port=port, path=path, scheme=scheme,
         transport="sse" if "sse" in path else "streamable-http",
-        server_name=si.get("name", "?"), server_version=si.get("version", "?"),
-        protocol=(versions[0] if versions else MODERN_PROTOCOL),
-        protocol_era="modern", supported_versions=versions, discover_used=True,
-        cache_ttl_ms=result.get("ttlMs"), cache_scope=result.get("cacheScope", ""),
-        capabilities=caps,
-        instructions=instr, instructions_poisoned=bool(POISON_RE.search(instr)),
-        server_header=r.headers.get("server", ""), powered_by=r.headers.get("x-powered-by", ""),
+        server_name=name, server_version=ver,
+        protocol=_protocol_str(versions[0]) if versions and isinstance(versions[0], str)
+        else MODERN_PROTOCOL,
+        protocol_era="modern", supported_versions=[v for v in versions if isinstance(v, str)],
+        discover_used=True,
+        cache_ttl_ms=result.get("ttlMs") if isinstance(result.get("ttlMs"), int) else None,
+        cache_scope=cache_scope if isinstance(cache_scope, str) else "",
+        capabilities=_capability_names(result.get("capabilities")),
+        instructions=instr, instructions_poisoned=bool(instr and POISON_RE.search(instr)),
+        server_header=_header_str(r.headers, "server"),
+        powered_by=_header_str(r.headers, "x-powered-by"),
         session_id=None, authenticated=sent_auth,
     )
     if sent_auth:
-        ep.findings.append("server/discover succeeded with the supplied credentials")
+        ep.add_finding("discovery", "server/discover succeeded with the supplied credentials")
     else:
-        ep.findings.append("server/discover succeeded without credentials (no authentication)")
+        ep.add_finding("no-authentication",
+                       "server/discover succeeded without credentials (no authentication)")
     return ep
 
 
@@ -480,9 +649,12 @@ def _list(url, method, key, sid, proxy, timeout, insecure, headers, retries=2, m
                        proxy, timeout, None if modern else sid, insecure, h, retries)
     except Exception:
         return []
-    if isinstance(r.body, dict):
-        return (r.body.get("result") or {}).get(key, []) or []
-    return []
+    body = r.body if isinstance(getattr(r, "body", None), dict) else None
+    result = body.get("result") if isinstance(body, dict) else None
+    if not isinstance(result, dict):
+        return []
+    items = result.get(key) or []
+    return items if isinstance(items, list) else []
 
 
 def _tool_signature(t):
@@ -513,25 +685,48 @@ def _all_strings(obj):
 
 
 def _analyze_tool(t):
+    if not isinstance(t, dict):
+        return None
     name = t.get("name", "")
-    desc = t.get("description", "") or ""
-    blob = (name + " " + desc).lower()
-    tags = sorted({tag for kw, tag in RISK_KEYWORDS.items() if kw in blob})
-    props = (t.get("inputSchema") or {}).get("properties") or {}
-    freeform = sorted(p for p, spec in props.items()
-                      if isinstance(spec, dict) and spec.get("type") == "string"
-                      and not spec.get("enum"))
-    injection = bool(freeform) and bool(set(tags) & INJECTABLE_TAGS)
+    if not isinstance(name, str) or not name:
+        name = "?"
+    desc = t.get("description", "")
+    if not isinstance(desc, str):
+        desc = ""
+    tags = set(tags_for_text(name + " " + desc))
+    schema = t.get("inputSchema")
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(props, dict):
+        props = {}
+    freeform = []
+    for pname, spec in props.items():
+        if not isinstance(pname, str) or not isinstance(spec, dict):
+            continue
+        if spec.get("type") == "string" and not spec.get("enum"):
+            freeform.append(pname)
+        if _param_is_secret(pname):
+            tags.add("secret")
+    # ``run-sql`` / "Execute a query" is a SQL tool. The verb "run" must not
+    # also tag it exec (that used to make --deep call it command injection).
+    if (tags & {"sql", "query"}) and "rce" not in tags:
+        tags.discard("exec")
+    freeform = sorted(freeform)
+    tag_list = sorted(tags)
+    injection = bool(freeform) and bool(set(tag_list) & INJECTABLE_TAGS)
     # full-schema poisoning: scan the WHOLE tool's raw string values (param names,
     # descriptions, enums, annotations, nested schema) - NOT a json.dumps(), which
     # would escape control chars and hide ANSI payloads.
-    full_text = "\n".join(_all_strings(t))
+    full_text = "\n".join(s for s in _all_strings(t) if isinstance(s, str))
     poisoned = bool(POISON_RE.search(full_text))
     hidden = hidden_char_kinds(full_text)
-    return ToolInfo(name=name, description=desc, tags=tags,
+    try:
+        signature = _tool_signature(t)
+    except (TypeError, ValueError):
+        signature = ""
+    return ToolInfo(name=name, description=desc, tags=tag_list,
                     poisoned=poisoned,
                     freeform_params=freeform, injection_surface=injection,
-                    hidden_chars=hidden, signature=_tool_signature(t))
+                    hidden_chars=hidden, signature=signature)
 
 
 def enumerate_endpoint(ep, proxy=None, timeout=8.0, insecure=False, full=False,
@@ -553,29 +748,42 @@ def enumerate_endpoint(ep, proxy=None, timeout=8.0, insecure=False, full=False,
     if not modern:
         _notify_initialized(ep.url, ep.session_id, proxy, timeout, insecure, headers)
 
-    raw_tools = _list(ep.url, "tools/list", "tools", ep.session_id, proxy, timeout,
-                      insecure, headers, modern=modern)
+    raw_tools = [t for t in _list(ep.url, "tools/list", "tools", ep.session_id, proxy, timeout,
+                                  insecure, headers, modern=modern) if isinstance(t, dict)]
     for raw in raw_tools:
-        ep.tools.append(_analyze_tool(raw))
+        info = _analyze_tool(raw)
+        if info is not None:
+            ep.tools.append(info)
 
     res = pr = templates = []
     if full or deep:
-        res = _list(ep.url, "resources/list", "resources", ep.session_id, proxy, timeout,
-                    insecure, headers, modern=modern)
-        ep.resources = [r.get("uri", r.get("name", "?")) for r in res]
+        res = [r for r in _list(ep.url, "resources/list", "resources", ep.session_id, proxy,
+                                timeout, insecure, headers, modern=modern) if isinstance(r, dict)]
+        ep.resources = [_listing_label(r, "uri", "name") for r in res]
         for r in res:
-            if POISON_RE.search(json.dumps(r)):
-                ep.findings.append(f"resource looks POISONED: {r.get('uri', r.get('name','?'))}")
-        pr = _list(ep.url, "prompts/list", "prompts", ep.session_id, proxy, timeout,
-                   insecure, headers, modern=modern)
-        ep.prompts = [p.get("name", "?") for p in pr]
+            try:
+                blob = json.dumps(r)
+            except (TypeError, ValueError):
+                continue
+            if POISON_RE.search(blob):
+                ep.add_finding("poisoned-resource",
+                               f"resource looks POISONED: {_listing_label(r, 'uri', 'name')}")
+        pr = [p for p in _list(ep.url, "prompts/list", "prompts", ep.session_id, proxy, timeout,
+                               insecure, headers, modern=modern) if isinstance(p, dict)]
+        ep.prompts = [_listing_label(p, "name") for p in pr]
         for p in pr:
-            if POISON_RE.search(json.dumps(p)):
-                ep.findings.append(f"prompt looks POISONED: {p.get('name','?')}")
+            try:
+                blob = json.dumps(p)
+            except (TypeError, ValueError):
+                continue
+            if POISON_RE.search(blob):
+                ep.add_finding("poisoned-resource",
+                               f"prompt looks POISONED: {_listing_label(p, 'name')}")
 
     if deep:
-        templates = _list(ep.url, "resources/templates/list", "resourceTemplates",
-                          ep.session_id, proxy, timeout, insecure, headers, modern=modern)
+        templates = [t for t in _list(ep.url, "resources/templates/list", "resourceTemplates",
+                                     ep.session_id, proxy, timeout, insecure, headers, modern=modern)
+                     if isinstance(t, dict)]
         from . import deep as _deep
         _deep.run(ep, raw_tools, res, templates, pr, read_resources,
                   proxy, timeout, insecure, headers, deep_max_bytes, deep_max_resources)
@@ -584,43 +792,67 @@ def enumerate_endpoint(ep, proxy=None, timeout=8.0, insecure=False, full=False,
     return ep
 
 
+def _listing_label(item, *keys):
+    if isinstance(item, dict):
+        for key in keys:
+            value = item.get(key)
+            if isinstance(value, str) and value:
+                return value
+    return "?"
+
+
 def _score(ep):
     score = 0
     if ep.protocol_era in ("modern", "dual"):
-        ep.findings.append(
+        versions = [v for v in (ep.supported_versions or []) if isinstance(v, str)]
+        ep.add_finding(
+            "discovery",
             f"protocol era: {ep.protocol_era} (server/discover, spec 2026-07-28)"
-            + (f"; supports {', '.join(ep.supported_versions)}" if ep.supported_versions else ""))
+            + (f"; supports {', '.join(versions)}" if versions else ""))
     if not ep.auth_required and not ep.authenticated and ep.transport != "stdio":
         score += 20
     st = (ep.auth or {}).get("status")
     for hy in (ep.auth or {}).get("hygiene", []):
         score += 10
-        ep.findings.append("oauth-hygiene: " + hy)
+        ep.add_finding("oauth-hygiene", "oauth-hygiene: " + hy)
     if st == "oauth2.1":
-        ep.findings.append("properly OAuth 2.1 protected (MCP auth spec)")
+        ep.add_finding("discovery", "properly OAuth 2.1 protected (MCP auth spec)")
     elif st == "misconfig":
         score += 10
-        ep.findings.append("OAuth misconfiguration: "
-                           + ", ".join(ep.auth.get("issues") or ["incomplete metadata"]))
+        ep.add_finding("auth-misconfig",
+                       "OAuth misconfiguration: "
+                       + ", ".join(ep.auth.get("issues") or ["incomplete metadata"]))
     elif st == "non-standard":
         score += 6
-        ep.findings.append("auth required but no OAuth discovery metadata (non-standard)")
+        ep.add_finding("auth-misconfig",
+                       "auth required but no OAuth discovery metadata (non-standard)")
     if ep.instructions_poisoned:
         score += 20
-        ep.findings.append("server instructions contain injected content")
+        ep.add_finding("poisoned-instructions", "server instructions contain injected content")
     ih = hidden_char_kinds(ep.instructions)
     if ih:
         score += 12
-        ep.findings.append("hidden-characters: server instructions contain "
-                           + ", ".join(ih) + " (concealed content)")
+        ep.add_finding("hidden-characters",
+                       "hidden-characters: server instructions contain "
+                       + ", ".join(ih) + " (concealed content)")
+    nh = hidden_char_kinds(ep.server_name)
+    if nh:
+        score += 12
+        ep.add_finding("hidden-characters",
+                       "hidden-characters: server name contains "
+                       + ", ".join(nh) + " (concealed content)")
     for t in ep.tools:
-        if t.hidden_chars:
-            score += 12
-            ep.findings.append(f"hidden-characters: tool '{t.name}' metadata contains "
-                               + ", ".join(t.hidden_chars) + " (concealed instructions)")
-    poisoned = [t for t in ep.tools if t.poisoned]
-    injectable = [t for t in ep.tools if t.injection_surface]
+        if t is None or not t.hidden_chars:
+            continue
+        score += 12
+        ep.add_finding("hidden-characters",
+                       f"hidden-characters: tool '{t.name}' metadata contains "
+                       + ", ".join(t.hidden_chars) + " (concealed instructions)")
+    poisoned = [t for t in ep.tools if t is not None and t.poisoned]
+    injectable = [t for t in ep.tools if t is not None and t.injection_surface]
     for t in ep.tools:
+        if t is None:
+            continue
         score += 6 * len(set(t.tags) & DANGEROUS_TAGS)
         if t.poisoned:
             score += 25
@@ -630,39 +862,46 @@ def _score(ep):
         if "POISONED" in f or "injected" in f:
             score += 8
     if poisoned:
-        ep.findings.append(f"{len(poisoned)} tool description(s) look POISONED: "
-                           + ", ".join(t.name for t in poisoned))
+        ep.add_finding("poisoned-tool",
+                       f"{len(poisoned)} tool description(s) look POISONED: "
+                       + ", ".join(t.name for t in poisoned))
     if injectable:
-        ep.findings.append("free-form input on high-impact tools (injection surface): "
-                           + ", ".join(t.name for t in injectable))
-    dangerous = [t for t in ep.tools if set(t.tags) & {"rce", "sql", "money", "destructive"}]
+        ep.add_finding("injection-surface",
+                       "free-form input on high-impact tools (injection surface): "
+                       + ", ".join(t.name for t in injectable))
+    dangerous = [t for t in ep.tools if t is not None and set(t.tags) & {"rce", "sql", "money", "destructive"}]
     if dangerous:
-        ep.findings.append("high-impact tools exposed: " + ", ".join(t.name for t in dangerous))
+        ep.add_finding("dangerous-tool",
+                       "high-impact tools exposed: " + ", ".join(t.name for t in dangerous))
     # toxic flow: sensitive-data access + outbound network on the same server
     # (private data + egress => exfiltration path). Heuristic, no LLM (Invariant).
-    sources = [t for t in ep.tools if set(t.tags) & {"secret", "pii", "db", "sql", "filesystem"}]
-    egress = [t for t in ep.tools if "network" in t.tags]
+    sources = [t for t in ep.tools if t is not None and set(t.tags) & {"secret", "pii", "db", "sql", "filesystem"}]
+    egress = [t for t in ep.tools if t is not None and "network" in t.tags]
     if sources and egress:
         score += 10
-        ep.findings.append(
+        ep.add_finding(
+            "toxic-flow",
             "toxic-flow: server exposes both sensitive-data access ("
             + ", ".join(t.name for t in sources[:3]) + ") and outbound network ("
             + ", ".join(t.name for t in egress[:3]) + ") - data-exfiltration path")
-    hint = next((h for h in RISKY_NAME_HINTS if h in ep.server_name.lower()), None)
+    hint = next((h for h in RISKY_NAME_HINTS if isinstance(ep.server_name, str) and h in ep.server_name.lower()), None)
     if hint:
-        ep.findings.append(f"server name suggests elevated/untrusted purpose ('{hint}')")
+        ep.add_finding("risky-name",
+                       f"server name suggests elevated/untrusted purpose ('{hint}')")
     # weak / predictable session id (legacy transport)
     sid = ep.session_id or ""
     if sid and _weak_session(sid):
         score += 8
-        ep.findings.append(f"weak-session: session id '{sid}' is short or predictable "
-                           f"(guessable; not cryptographically random)")
+        ep.add_finding("weak-session",
+                       f"weak-session: session id '{sid}' is short or predictable "
+                       f"(guessable; not cryptographically random)")
     # credentials accepted over cleartext http on a routable host
     from .transport import _is_loopback
     if ep.scheme == "http" and not _is_loopback(ep.host) and (ep.auth_required or ep.authenticated):
         score += 10
-        ep.findings.append("plaintext-http-auth: authentication used over cleartext http:// on a "
-                           "non-loopback host (credentials exposed in transit)")
+        ep.add_finding("plaintext-http-auth",
+                       "plaintext-http-auth: authentication used over cleartext http:// on a "
+                       "non-loopback host (credentials exposed in transit)")
     # transport-probe (1.0.0) contributions
     _tf_weight = {"dns-rebinding": 18, "cors-reflect-credentials": 18, "lan-exposure": 20,
                   "cors-wildcard": 10, "cors-reflect": 8, "unauthenticated-tasks": 20}
@@ -671,7 +910,8 @@ def _score(ep):
     # known-vulnerable version matches (1.0.0, offline DB)
     for adv in ep.known_vulns:
         score += 20
-        ep.findings.append(
+        ep.add_finding(
+            "known-vulnerable",
             f"known-vulnerable: {ep.server_name} {ep.server_version} matches "
             f"{adv['id']} ({adv.get('class', '?')}, CVSS {adv.get('cvss', '?')}) - {adv.get('detail', '')}")
     # deep-analysis (0.6.0) contributions
@@ -755,11 +995,17 @@ def parse_ports(spec):
         part = part.strip()
         if not part:
             continue
-        if "-" in part:
-            a, b = part.split("-", 1)
-            ports.update(range(int(a), int(b) + 1))
-        else:
-            ports.add(int(part))
+        try:
+            if "-" in part:
+                a, b = part.split("-", 1)
+                start, end = int(a), int(b)
+                if end < start:
+                    raise ValueError
+                ports.update(range(start, end + 1))
+            else:
+                ports.add(int(part))
+        except ValueError:
+            raise ValueError(f"invalid port specification: {part!r}") from None
     return sorted(p for p in ports if 0 < p < 65536)
 
 
@@ -789,7 +1035,7 @@ def _flag_tool_shadowing(found):
             if others:
                 detail = (f"tool '{t.name}' is also offered by {len(others)} other server(s) "
                           f"({', '.join(sorted(others))}) - shadowing/override risk")
-                ep.findings.append("tool-shadowing: " + detail)
+                ep.add_finding("tool-shadowing", "tool-shadowing: " + detail)
                 ep.transport_findings.append({"class": "tool-shadowing", "detail": detail})
                 ep.risk_score += 6
                 ep.risk_level = ("critical" if ep.risk_score >= 60 else "high" if ep.risk_score >= 35
@@ -812,7 +1058,7 @@ def _flag_sibling_auth_gaps(found):
             for e in openish:
                 detail = (f"sibling endpoint(s) require auth ({authed_paths}) but {e.path} "
                           f"does not - inconsistent authentication (CVE-2026-33032 class)")
-                e.findings.append("sibling-endpoint-auth-gap: " + detail)
+                e.add_finding("sibling-endpoint-auth-gap", "sibling-endpoint-auth-gap: " + detail)
                 e.transport_findings.append({"class": "sibling-endpoint-auth-gap", "detail": detail})
                 e.risk_score += 15
                 e.risk_level = ("critical" if e.risk_score >= 60 else "high" if e.risk_score >= 35
@@ -845,25 +1091,48 @@ def scan(targets, ports, paths=None, schemes=("http",), proxy=None, timeout=8.0,
                 for sc in schemes:
                     jobs.append(("hpp", h, p, path, sc))
 
-    def run(job):
+    def _job_label(job):
         if job[0] == "url":
-            return probe_url(job[1], proxy, timeout, insecure, headers, retries, on_diag)
-        _, h, p, path, sc = job
-        return probe(h, p, path, sc, proxy, timeout, insecure, headers, retries, on_diag)
+            return job[1]
+        return f"{job[4]}://{job[1]}:{job[2]}{job[3]}"
+
+    def run(job):
+        try:
+            if job[0] == "url":
+                return probe_url(job[1], proxy, timeout, insecure, headers, retries, on_diag)
+            _, h, p, path, sc = job
+            return probe(h, p, path, sc, proxy, timeout, insecure, headers, retries, on_diag)
+        except Exception as ex:
+            # One hostile or malformed endpoint must not discard the rest of the sweep.
+            if on_diag:
+                on_diag(_job_label(job), None, f"probe error: {type(ex).__name__}")
+            return None
 
     found = []
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         futs = [pool.submit(run, j) for j in jobs]
         for fut in as_completed(futs):
-            ep = fut.result()
+            try:
+                ep = fut.result()
+            except Exception as ex:
+                if on_diag:
+                    on_diag("?", None, f"probe error: {type(ex).__name__}")
+                continue
             if ep is None:
                 continue
-            enumerate_endpoint(ep, proxy, timeout, insecure, full, headers, auth_probe,
-                               deep, read_resources, deep_max_bytes, deep_max_resources,
-                               transport_probe)
+            try:
+                enumerate_endpoint(ep, proxy, timeout, insecure, full, headers, auth_probe,
+                                   deep, read_resources, deep_max_bytes, deep_max_resources,
+                                   transport_probe)
+            except Exception as ex:
+                if on_diag:
+                    on_diag(getattr(ep, "url", "?"), None, f"enumerate error: {type(ex).__name__}")
             found.append(ep)
             if on_found:
-                on_found(ep)
+                try:
+                    on_found(ep)
+                except Exception:
+                    pass
     found = dedupe(found)
     _flag_sibling_auth_gaps(found)
     _flag_tool_shadowing(found)

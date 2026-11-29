@@ -10,7 +10,6 @@ COPY . /app/vulnlab/
 
 EXPOSE 9100
 ENV VULNLAB_HOST=0.0.0.0 VULNLAB_PORT=9100
-# Flip these to demonstrate specific scenarios:
-#   VULNLAB_OAUTH_SSRF=1   -> OAuth metadata points at link-local (SSRF)
+# Scenarios are selected by URL path (/mcp/oauth-ssrf is always the SSRF case).
 #   MCPSWEEP_RUGPULL=1     -> /mcp/rugpull serves the poisoned tool definition
 CMD ["python", "-m", "vulnlab"]

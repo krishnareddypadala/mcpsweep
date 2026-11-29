@@ -22,7 +22,8 @@ import urllib.error
 import urllib.request
 
 from .scanner import (_build_opener, _discover_payload, _init_payload,
-                      _merge_headers, _modern_headers, _parse_body)
+                      _merge_headers, _modern_headers, _parse_body,
+                      _read_bounded, DEFAULT_MAX_BODY)
 
 _EVIL_HOST = "mcpsweep-rebind.example"
 _EVIL_ORIGIN = "http://mcpsweep-rebind.example"
@@ -35,13 +36,13 @@ def _raw(url, method, proxy, timeout, insecure, headers, data=None):
     opener = _build_opener(proxy, insecure)
     try:
         with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", "replace")
+            raw = _read_bounded(resp, DEFAULT_MAX_BODY).decode("utf-8", "replace")
             h = {k.lower(): v for k, v in resp.headers.items()}
             return getattr(resp, "status", 200), h, raw
     except urllib.error.HTTPError as e:
         h = {k.lower(): v for k, v in (e.headers or {}).items()}
         try:
-            raw = e.read().decode("utf-8", "replace")
+            raw = _read_bounded(e, DEFAULT_MAX_BODY).decode("utf-8", "replace")
         except Exception:
             raw = ""
         return e.code, h, raw
@@ -107,7 +108,7 @@ def probe_transport(ep, proxy=None, timeout=8.0, insecure=False, headers=None):
 
     def add(cls, detail):
         ep.transport_findings.append({"class": cls, "detail": detail})
-        ep.findings.append(f"{cls}: {detail}")
+        ep.add_finding(cls, f"{cls}: {detail}")
 
     # 1) DNS-rebinding / Host+Origin validation --------------------------------
     if ep.protocol_era == "modern":

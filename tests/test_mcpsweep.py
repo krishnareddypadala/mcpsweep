@@ -11,8 +11,6 @@ import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import pytest
-
 import mcpsweep
 from mcpsweep import scan
 from mcpsweep import diff as _diff
