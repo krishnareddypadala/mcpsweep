@@ -279,7 +279,7 @@ Project is Phase-3 beta; IDs carry a `:2025` suffix.
 | 2 | **DNS-rebinding / Origin-Host probe** (repeat safe `tools/list`/discover with `Origin: http://evil` + spoofed `Host`; flag acceptance) | H (~48 Origin + ~22 rebind CVEs) | ✅✅✅ | 🟢 all three |
 | 3 | **CORS check** (`OPTIONS` preflight; flag `ACAO: *` or reflected origin + credentials) | M-H (~18 CVEs) | ✅✅✅ | Claude+deep-research |
 | 4 | **Sibling-endpoint auth consistency** (probe `/mcp`,`/mcp_message`,`/sse`,`/messages`,`/message`; flag mixed 401/200) | H (CVE-2026-33032 9.8) | ✅✅✅ | 🟢 all three |
-| 5 | **0.0.0.0 / LAN exposure finding** (non-loopback + no auth → raise severity) | H (CVE-2026-49257 10.0; NeighborJack; ~24 CVEs) | ✅✅✅ (we're a sweeper) | 🟢 all three |
+| 5 | **0.0.0.0 / LAN exposure finding** (private/LAN address + no auth → raise severity; public hosts are not flagged) | H (CVE-2026-49257 10.0; NeighborJack; ~24 CVEs) | ✅✅✅ (we're a sweeper) | 🟢 all three |
 | 6 | **Passive OAuth hygiene** (parse `WWW-Authenticate` + RFC 9728/8414; flag non-https/`javascript:`/`file:` schemes, shell metachars in endpoints, private/link-local/metadata-IP targets, missing `iss`, over-broad scopes, mismatched `resource`) - **never fetch the flagged targets** | H (CVE-2025-6514 9.6, 2026-51994 9.1; ~53 OAuth + ~82 SSRF) | ✅✅✅ | 🟢 all three |
 | 7 | **Offline known-vuln version DB** (match `serverInfo.name/version` vs a **bundled** advisory JSON; update per release) | H (554 records) | ✅✅✅ if bundled; ❌LO if live OSV | 🟢 all three |
 | 8 | Unauthenticated `tasks/*` probe (`tasks/list` w/o creds / other session) | M-H (CVE-2026-52870/111767) | ✅ RO (list only) | deep-research |

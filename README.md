@@ -163,7 +163,8 @@ Reports **new / removed servers and tools**, **newly-poisoned** descriptions, an
   SSE-framed responses). Dual-era servers are tagged.
 - **Transport weaknesses** (read-only live probes): **DNS-rebinding** (foreign
   `Host`/`Origin` accepted), **CORS** wildcard/reflected-with-credentials,
-  **LAN exposure** (unauthenticated on a non-loopback address - NeighborJack),
+  **LAN exposure** (unauthenticated on a private/LAN address - NeighborJack;
+  a public address is exposed by design and is not flagged),
   and **sibling-endpoint auth gaps** (one path protected, a sibling open).
 - **Known-vulnerable versions**: matches `serverInfo` against a **bundled,
   offline** advisory DB (no OSV/NVD calls).
@@ -215,8 +216,9 @@ for ep in scan(["10.10.0.31"], ports=[8090], proxy="http://127.0.0.1:8080"):
 
 ## Roadmap
 
-Planned features - stdio scanning, OAuth/auth-spec detection, deep vulnerability
-discovery, policy baselines, and active authz probing - are specced in
+stdio scanning, OAuth/auth-spec detection, deep vulnerability discovery, policy
+baselines, and active authz probing have shipped. The design notes, and the
+pieces of that design that are still not implemented, are in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## License
