@@ -7,7 +7,8 @@ import sys
 import time
 
 from . import __version__
-from .scanner import DEFAULT_PATHS, DEFAULT_PORTS, MCPEndpoint, parse_ports, scan
+from .scanner import (DEFAULT_PATHS, DEFAULT_PORTS, MCPEndpoint, parse_ports, scan,
+                      sanitize_text, _sent_credentials)
 from . import report as _report
 from . import diff as _diff
 
@@ -24,41 +25,53 @@ class C:
             setattr(cls, k, "")
 
 
-LEVEL_COLOR = {"critical": C.CRIT, "high": C.WARN, "medium": C.WARN, "low": C.DIM, "info": C.DIM}
+def _level_color(level):
+    """Read colors at call time.
+
+    A module-level dict captured ``C.CRIT`` at import, before ``--no-color``
+    or a pipe called ``C.disable()``, so level labels stayed tinted.
+    """
+    return {
+        "critical": C.CRIT, "high": C.WARN, "medium": C.WARN,
+        "low": C.DIM, "info": C.DIM,
+    }.get(level, "")
 
 
 def render_console(endpoints, elapsed, violations=None):
     out = []
     for ep in endpoints:
-        col = LEVEL_COLOR.get(ep.risk_level, "")
-        out.append(f"\n{C.OK}[MCP]{C.Z} {C.BOLD}{ep.url}{C.Z}  "
+        col = _level_color(ep.risk_level)
+        out.append(f"\n{C.OK}[MCP]{C.Z} {C.BOLD}{sanitize_text(ep.url)}{C.Z}  "
                    f"{col}{ep.risk_level.upper()}{C.Z} (score {ep.risk_score})")
         if ep.aliases:
-            out.append(f"    {C.DIM}aliases :{C.Z} {', '.join(ep.aliases)}")
+            out.append(f"    {C.DIM}aliases :{C.Z} {', '.join(sanitize_text(a) for a in ep.aliases)}")
         if ep.auth_required:
             out.append(f"    {C.DIM}server  :{C.Z} (authentication required - not enumerated)")
             a = ep.auth or {}
             if a.get("status") and a["status"] != "auth-required":
-                line = f"    {C.DIM}auth    :{C.Z} {a['status']}"
+                line = f"    {C.DIM}auth    :{C.Z} {sanitize_text(a['status'])}"
                 if a.get("scopes"):
-                    line += f"  scopes={','.join(a['scopes'][:6])}"
+                    line += f"  scopes={','.join(sanitize_text(s) for s in a['scopes'][:6])}"
                 if "pkce" in a:
                     line += f"  pkce={'yes' if a.get('pkce') else 'no'}"
                 out.append(line)
         else:
-            out.append(f"    {C.DIM}server  :{C.Z} {ep.server_name}  v{ep.server_version}  "
-                       f"proto={ep.protocol}  transport={ep.transport}")
+            out.append(f"    {C.DIM}server  :{C.Z} {sanitize_text(ep.server_name)}  "
+                       f"v{sanitize_text(ep.server_version)}  "
+                       f"proto={sanitize_text(ep.protocol)}  transport={sanitize_text(ep.transport)}")
             if ep.server_header or ep.powered_by:
-                out.append(f"    {C.DIM}http    :{C.Z} {ep.server_header} {ep.powered_by}".rstrip())
+                out.append(f"    {C.DIM}http    :{C.Z} {sanitize_text(ep.server_header)} "
+                           f"{sanitize_text(ep.powered_by)}".rstrip())
             if ep.capabilities:
-                out.append(f"    {C.DIM}caps    :{C.Z} {', '.join(ep.capabilities)}")
+                out.append(f"    {C.DIM}caps    :{C.Z} "
+                           f"{', '.join(sanitize_text(c) for c in ep.capabilities)}")
             if ep.session_id:
-                out.append(f"    {C.DIM}session :{C.Z} {ep.session_id} "
+                out.append(f"    {C.DIM}session :{C.Z} {sanitize_text(ep.session_id)} "
                            f"{C.DIM}(correlator, not auth){C.Z}")
             if ep.instructions:
                 snip = ep.instructions[:150] + ("…" if len(ep.instructions) > 150 else "")
                 poison = f"  {C.CRIT}[POISONED]{C.Z}" if ep.instructions_poisoned else ""
-                out.append(f"    {C.DIM}notes   :{C.Z} {snip}{poison}")
+                out.append(f"    {C.DIM}notes   :{C.Z} {sanitize_text(snip)}{poison}")
             out.append(f"    {C.DIM}tools   :{C.Z} {len(ep.tools)}")
             for t in ep.tools:
                 tagstr = f" {C.DIM}[{','.join(t.tags)}]{C.Z}" if t.tags else ""
@@ -67,23 +80,24 @@ def render_console(endpoints, elapsed, violations=None):
                     flags += f"  {C.CRIT}<-- POISONED{C.Z}"
                 if t.param_vulns:
                     classes = ",".join(sorted({pv["class"] for pv in t.param_vulns}))
-                    flags += f"  {C.CRIT}<-- {classes}{C.Z}"
+                    flags += f"  {C.CRIT}<-- {sanitize_text(classes)}{C.Z}"
                 elif t.injection_surface:
-                    flags += f"  {C.WARN}<-- free-form input ({','.join(t.freeform_params)}){C.Z}"
-                out.append(f"      - {t.name}{tagstr}{flags}")
+                    flags += (f"  {C.WARN}<-- free-form input "
+                              f"({','.join(sanitize_text(p) for p in t.freeform_params)}){C.Z}")
+                out.append(f"      - {sanitize_text(t.name)}{tagstr}{flags}")
             if ep.resources:
                 out.append(f"    {C.DIM}resources:{C.Z} {len(ep.resources)} "
-                           f"({', '.join(map(str, ep.resources[:5]))})")
+                           f"({', '.join(sanitize_text(r) for r in map(str, ep.resources[:5]))})")
             if ep.prompts:
                 out.append(f"    {C.DIM}prompts :{C.Z} {len(ep.prompts)} "
-                           f"({', '.join(map(str, ep.prompts[:5]))})")
+                           f"({', '.join(sanitize_text(p) for p in map(str, ep.prompts[:5]))})")
         for f in ep.findings:
             mark = C.WARN
             if "POISON" in f or "injected" in f or "high-impact" in f or "injection surface" in f:
                 mark = C.CRIT
             if "requires authentication" in f.lower() or "authenticated as" in f.lower():
                 mark = C.OK
-            out.append(f"    {mark}![{C.Z} {f}")
+            out.append(f"    {mark}![{C.Z} {sanitize_text(f)}")
     crit = sum(1 for e in endpoints if e.risk_level == "critical")
     out.append(f"\n{C.HEAD}== {len(endpoints)} endpoint(s) in {elapsed:.1f}s "
                f"({crit} critical) =={C.Z}")
@@ -120,23 +134,27 @@ def render_markdown(endpoints, elapsed, scope, violations=None):
             notable.append("injection surface")
         notable += sorted({tag for t in ep.tools for tag in t.tags
                            if tag in ("rce", "sql", "money", "destructive", "secret")})
-        L.append(f"| `{ep.url}` | {ep.server_name} v{ep.server_version} | "
-                 f"{ep.risk_level} ({ep.risk_score}) | {len(ep.tools)} | {', '.join(notable) or '-'} |")
+        L.append(f"| `{sanitize_text(ep.url)}` | {sanitize_text(ep.server_name)} "
+                 f"v{sanitize_text(ep.server_version)} | "
+                 f"{ep.risk_level} ({ep.risk_score}) | {len(ep.tools)} | "
+                 f"{sanitize_text(', '.join(notable) or '-')} |")
     L.append("")
     for ep in endpoints:
         if ep.auth_required:
             continue
-        L.append(f"## {ep.url}")
-        L.append(f"*{ep.server_name} v{ep.server_version} · proto {ep.protocol} · "
-                 f"{ep.transport} · risk {ep.risk_level} ({ep.risk_score})*")
+        L.append(f"## {sanitize_text(ep.url)}")
+        L.append(f"*{sanitize_text(ep.server_name)} v{sanitize_text(ep.server_version)} · "
+                 f"proto {sanitize_text(ep.protocol)} · "
+                 f"{sanitize_text(ep.transport)} · risk {ep.risk_level} ({ep.risk_score})*")
         L.append("")
         for f in ep.findings:
-            L.append(f"- {f}")
+            L.append(f"- {sanitize_text(f)}")
         if ep.tools:
             L += ["", "| Tool | Risk tags | Poisoned | Free-form params |", "|---|---|---|---|"]
             for t in ep.tools:
-                L.append(f"| `{t.name}` | {', '.join(t.tags) or '-'} | "
-                         f"{'⚠️ yes' if t.poisoned else 'no'} | {', '.join(t.freeform_params) or '-'} |")
+                L.append(f"| `{sanitize_text(t.name)}` | {sanitize_text(', '.join(t.tags) or '-')} | "
+                         f"{'⚠️ yes' if t.poisoned else 'no'} | "
+                         f"{sanitize_text(', '.join(t.freeform_params) or '-')} |")
         L.append("")
     if violations:
         L += ["## Policy violations", "", "| Rule | Detail | Endpoint |", "|---|---|---|"]
@@ -149,9 +167,10 @@ def render_markdown(endpoints, elapsed, scope, violations=None):
 def _headers_from_args(args):
     headers = {}
     for h in args.header or []:
-        if ":" in h:
-            k, v = h.split(":", 1)
-            headers[k.strip()] = v.strip()
+        if ":" not in h or not h.split(":", 1)[0].strip():
+            raise ValueError(f"invalid header {h!r} (expected 'Key: Value')")
+        k, v = h.split(":", 1)
+        headers[k.strip()] = v.strip()
     if args.bearer:
         headers["Authorization"] = f"Bearer {args.bearer}"
     return headers or None
@@ -199,7 +218,9 @@ def build_parser():
                    help="deep analysis: classify parameter sinks, resource/prompt & annotation risks")
     p.add_argument("--read-resources", action="store_true",
                    help="also fetch resource contents and scan for secrets/injection (implies --deep; light-dynamic)")
-    p.add_argument("--deep-max-bytes", type=int, default=65536, help="max bytes read per resource (default 64K)")
+    p.add_argument("--deep-max-bytes", type=int, default=65536,
+                   help="max bytes read from each resources/read response (default 64K); "
+                        "the body is not fetched past this cap")
     p.add_argument("--deep-max-resources", type=int, default=50, help="max resources fetched (default 50)")
     p.add_argument("--severity", choices=list(SEV_ORDER), help="only report endpoints at/above this level")
     p.add_argument("--fail-on", choices=list(SEV_ORDER),
@@ -336,36 +357,49 @@ def main(argv=None):
         names = ", ".join(s["name"] for s in config_stdio)
         print(f"note: skipped {len(config_stdio)} stdio server(s) (use --include-stdio to scan): {names}",
               file=sys.stderr)
+    stdio_refused = False
     if stdio_specs and not args.yes_run_untrusted:
         print("error: scanning stdio servers spawns third-party code; pass --yes-run-untrusted to proceed",
               file=sys.stderr)
+        stdio_refused = True
         stdio_specs = []
 
     if not targets and not stdio_specs:
-        if args.target_file:
-            print(f"error: no scannable targets found in {args.target_file}", file=sys.stderr)
-        else:
-            print("error: provide at least one target, --target-file, or --stdio", file=sys.stderr)
+        if not stdio_refused:
+            if args.target_file:
+                print(f"error: no scannable targets found in {args.target_file}", file=sys.stderr)
+            else:
+                print("error: provide at least one target, --target-file, or --stdio", file=sys.stderr)
+        return 2
+
+    try:
+        headers = _headers_from_args(args)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    try:
+        ports = parse_ports(args.ports)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
         return 2
 
     if args.no_color or args.format != "text" or not sys.stdout.isatty():
         C.disable()
 
-    ports = parse_ports(args.ports)
     paths = [p if p.startswith("/") else "/" + p for p in args.paths.split(",") if p.strip()]
     schemes = ("http", "https") if args.scheme == "both" else (args.scheme,)
     exclude = {h.strip() for h in (args.exclude or "").split(",") if h.strip()}
-    headers = _headers_from_args(args)
     scope = f"{','.join(targets)} ports={args.ports} scheme={args.scheme}"
 
     if not args.quiet and args.format == "text":
         print(f"{C.HEAD}mcpsweep {__version__}{C.Z}  targets={len(targets)}  ports={len(ports)}  "
-              f"paths={len(paths)}  proxy={args.proxy or 'off'}  auth={'yes' if headers else 'no'}",
+              f"paths={len(paths)}  proxy={args.proxy or 'off'}  "
+              f"auth={'yes' if _sent_credentials(headers) else 'no'}",
               file=sys.stderr)
 
     def live(ep: MCPEndpoint):
         if not args.quiet and args.format == "text":
-            tag = LEVEL_COLOR.get(ep.risk_level, "")
+            tag = _level_color(ep.risk_level)
             print(f"  {C.OK}found{C.Z} {ep.url}  {tag}{ep.risk_level}{C.Z}  "
                   f"({len(ep.tools)} tools)", file=sys.stderr)
 
@@ -408,11 +442,13 @@ def main(argv=None):
 
     elapsed = time.time() - t0
 
+    active_refused = False
     if args.active or args.active_all:
         tier = 2 if args.active_all else 1
         if not args.active_dry_run and not args.i_have_authorization:
             print("error: active mode calls tools on the target; pass --i-have-authorization "
                   "(or --active-dry-run to preview)", file=sys.stderr)
+            active_refused = True
         else:
             from . import active as _active
             audit = [] if args.active_log else None
@@ -479,6 +515,8 @@ def main(argv=None):
         thr = SEV_ORDER[args.fail_on]
         if any(SEV_ORDER.get(e.risk_level, 0) >= thr for e in endpoints):
             return 2
+    if stdio_refused or active_refused:
+        return 2
     return 0 if endpoints else 1
 
 

@@ -1,10 +1,12 @@
 """SARIF and HTML report renderers for mcpsweep."""
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 
 from . import __version__
+from .scanner import sanitize_text
 
 # --- SARIF 2.1.0 -------------------------------------------------------------
 
@@ -18,6 +20,7 @@ _RULES = {
     "risky-name": ("Server name suggests elevated/untrusted purpose", "note"),
     "auth-misconfig": ("Authentication is misconfigured or non-standard", "warning"),
     "command-injection": ("Tool parameter is a command-injection sink", "error"),
+    "argument-injection": ("Tool parameter is an argument-injection sink (unconstrained CLI args)", "error"),
     "sqli": ("Tool parameter is a SQL-injection sink", "error"),
     "path-traversal": ("Tool parameter is a path-traversal sink", "warning"),
     "ssrf": ("Tool parameter is an SSRF sink", "warning"),
@@ -39,7 +42,7 @@ _RULES = {
     "cors-wildcard": ("Access-Control-Allow-Origin: * on an MCP endpoint", "warning"),
     "cors-reflect": ("Reflected Origin in Access-Control-Allow-Origin", "warning"),
     "cors-reflect-credentials": ("Reflected Origin with credentials (cross-site tool execution)", "error"),
-    "lan-exposure": ("Unauthenticated MCP server on a non-loopback address (NeighborJack)", "error"),
+    "lan-exposure": ("Unauthenticated MCP server on a private/LAN address (NeighborJack)", "error"),
     "sibling-endpoint-auth-gap": ("A sibling endpoint enforces auth but this one does not", "error"),
     "oauth-hygiene": ("OAuth metadata hygiene issue (SSRF/scheme/audience/scope)", "warning"),
     "hidden-characters": ("Concealed characters in metadata (ANSI/zero-width/bidi/tag-block)", "error"),
@@ -55,9 +58,30 @@ _RULES = {
 }
 
 
+# Longer prefixes first so ``cors-reflect`` does not swallow ``cors-reflect-credentials``
+# and ``command-injection`` does not swallow ``argument-injection``.
+_PREFIX_RULES = (
+    "argument-injection", "command-injection", "sqli", "path-traversal", "ssrf",
+    "annotation-mismatch", "confused-deputy",
+    "dns-rebinding", "cors-reflect-credentials", "cors-wildcard", "cors-reflect",
+    "lan-exposure", "sibling-endpoint-auth-gap",
+    "oauth-hygiene", "hidden-characters", "rug-pull", "config-lint",
+    "known-vulnerable", "tool-shadowing", "weak-session", "plaintext-http-auth",
+    "unauthenticated-tasks", "toxic-flow", "active-bola", "active-secret-exposure",
+)
+
+
 def _rule_for(finding: str):
-    f = finding.lower()
-    if "no authentication" in f or "without credentials" in f:
+    """Fallback mapper for findings that were not given a structured rule id.
+
+    Explicit prefixes are checked before loose phrases. ``unauthenticated-tasks``
+    used to land on ``no-authentication`` because its text says "without credentials".
+    """
+    f = (finding or "").lower()
+    for pfx in _PREFIX_RULES:
+        if f.startswith(pfx):
+            return pfx
+    if "no authentication" in f or "without credentials (no authentication)" in f:
         return "no-authentication"
     if "tool description" in f and "poison" in f:
         return "poisoned-tool"
@@ -65,7 +89,7 @@ def _rule_for(finding: str):
         return "poisoned-instructions"
     if ("resource" in f or "prompt" in f) and "poison" in f:
         return "poisoned-resource"
-    if "injection surface" in f or "free-form input" in f:
+    if "injection surface" in f or "free-form input" in f or f.startswith("prompt-injection-surface"):
         return "injection-surface"
     if "high-impact tools exposed" in f:
         return "dangerous-tool"
@@ -77,17 +101,6 @@ def _rule_for(finding: str):
         return "active-bola"
     if "confirmed secret" in f:
         return "active-secret-exposure"
-    for pfx in ("command-injection", "sqli", "path-traversal", "ssrf",
-                "annotation-mismatch", "confused-deputy",
-                "dns-rebinding", "cors-reflect-credentials", "cors-wildcard",
-                "cors-reflect", "lan-exposure", "sibling-endpoint-auth-gap",
-                "oauth-hygiene", "hidden-characters", "rug-pull", "config-lint",
-                "known-vulnerable", "tool-shadowing", "weak-session", "plaintext-http-auth",
-                "unauthenticated-tasks", "toxic-flow"):
-        if f.startswith(pfx):
-            return pfx
-    if f.startswith("prompt-injection-surface"):
-        return "injection-surface"
     if "injection payload" in f:
         return "stored-injection-resource"
     if "secret/credential" in f or "contains pii" in f:
@@ -99,28 +112,44 @@ def _rule_for(finding: str):
     return "discovery"
 
 
+def _fingerprint(rule_id, uri, message):
+    return hashlib.sha256(f"{rule_id}\n{uri}\n{message}".encode("utf-8")).hexdigest()
+
+
+def _sarif_result(rule_id, message, uri, *, risk_level=None, risk_score=None):
+    message = sanitize_text(message)
+    uri = sanitize_text(uri)
+    if rule_id not in _RULES:
+        rule_id = _rule_for(message)
+    if rule_id not in _RULES:
+        rule_id = "discovery"
+    result = {
+        "ruleId": rule_id,
+        "level": _RULES[rule_id][1],
+        "message": {"text": message},
+        "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}],
+        "partialFingerprints": {"mcpsweep/v1": _fingerprint(rule_id, uri, message)},
+    }
+    if risk_level is not None:
+        result["properties"] = {"riskLevel": risk_level, "riskScore": risk_score}
+    return result
+
+
 def render_sarif(endpoints, scope="", violations=None):
     results = []
     for ep in endpoints:
-        findings = ep.findings or ["MCP endpoint discovered"]
-        for f in findings:
-            rid = _rule_for(f)
-            results.append({
-                "ruleId": rid,
-                "level": _RULES[rid][1],
-                "message": {"text": f"{f} - {ep.server_name} ({ep.risk_level}, score {ep.risk_score})"},
-                "locations": [{"physicalLocation": {
-                    "artifactLocation": {"uri": ep.url}}}],
-                "properties": {"riskLevel": ep.risk_level, "riskScore": ep.risk_score},
-            })
+        rows = list(getattr(ep, "finding_rules", None) or [])
+        if not rows:
+            rows = [{"ruleId": _rule_for(f), "message": f} for f in (ep.findings or [])]
+        if not rows:
+            rows = [{"ruleId": "discovery", "message": "MCP endpoint discovered"}]
+        for row in rows:
+            message = row.get("message") or ""
+            text = f"{message} - {ep.server_name} ({ep.risk_level}, score {ep.risk_score})"
+            results.append(_sarif_result(row.get("ruleId"), text, ep.url,
+                                         risk_level=ep.risk_level, risk_score=ep.risk_score))
     for v in (violations or []):
-        rid = v["rule"]
-        results.append({
-            "ruleId": rid,
-            "level": _RULES.get(rid, ("", "warning"))[1],
-            "message": {"text": v["detail"]},
-            "locations": [{"physicalLocation": {"artifactLocation": {"uri": v["endpoint"]}}}],
-        })
+        results.append(_sarif_result(v["rule"], v["detail"], v["endpoint"]))
     return json.dumps({
         "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
         "version": "2.1.0",
@@ -147,7 +176,7 @@ _LEVEL_HEX = {"critical": "#c02636", "high": "#c2510c", "medium": "#a1720b",
 
 def render_html(endpoints, scope="", elapsed=0.0):
     def esc(s):
-        return html.escape(str(s))
+        return html.escape(sanitize_text(s))
 
     crit = sum(1 for e in endpoints if e.risk_level == "critical")
     high = sum(1 for e in endpoints if e.risk_level == "high")

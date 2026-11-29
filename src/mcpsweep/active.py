@@ -90,7 +90,7 @@ def run(ep, tier, proxy, timeout, insecure, headers, max_calls, dry_run, audit):
         idp, idspec = _id_param(props, required)
         if dry_run:
             plan = {p: _benign(props.get(p)) for p in required}
-            ep.findings.append(f"ACTIVE(dry-run): would call {name}({json.dumps(plan)})")
+            ep.add_finding("discovery", f"ACTIVE(dry-run): would call {name}({json.dumps(plan)})")
             continue
         if budget[0] <= 0:
             break
@@ -119,7 +119,8 @@ def run(ep, tier, proxy, timeout, insecure, headers, max_calls, dry_run, audit):
             ep.active_findings.append({"tool": name, "class": "bola",
                                        "detail": f"unauthenticated BOLA via {name}({idp}): distinct records",
                                        "evidence": ev})
-            ep.findings.append(f"ACTIVE: confirmed BOLA/IDOR via {name}({idp}) - returns different records unauthenticated")
+            ep.add_finding("active-bola",
+                           f"ACTIVE: confirmed BOLA/IDOR via {name}({idp}) - returns different records unauthenticated")
         # secret/PII exposure in real output
         for r in ok:
             if SECRET_RE.search(r) or PII_RE.search(r):
@@ -127,7 +128,8 @@ def run(ep, tier, proxy, timeout, insecure, headers, max_calls, dry_run, audit):
                 ep.active_findings.append({"tool": name, "class": "secret-exposure",
                                            "detail": f"{name} output contains a secret/PII",
                                            "evidence": r[:120]})
-                ep.findings.append(f"ACTIVE: confirmed secret/PII exposure in {name} output")
+                ep.add_finding("active-secret-exposure",
+                               f"ACTIVE: confirmed secret/PII exposure in {name} output")
                 break
 
     if confirmed:
