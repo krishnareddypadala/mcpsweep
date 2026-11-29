@@ -7,8 +7,8 @@ import sys
 import time
 
 from . import __version__
-from .scanner import (DEFAULT_PATHS, DEFAULT_PORTS, MCPEndpoint, parse_ports, scan,
-                      sanitize_text, _sent_credentials)
+from .scanner import (DEFAULT_PATHS, DEFAULT_PORTS, HostLimitError, MCPEndpoint,
+                      parse_ports, scan, sanitize_text, _sent_credentials)
 from . import report as _report
 from . import diff as _diff
 
@@ -209,6 +209,14 @@ def build_parser():
     p.add_argument("--insecure", "-k", action="store_true", help="skip TLS verification")
     p.add_argument("--timeout", type=float, default=8.0, help="per-request timeout seconds")
     p.add_argument("--concurrency", "-c", type=int, default=16, help="parallel probes")
+    p.add_argument("--max-hosts", type=int, default=4096,
+                   help="refuse when expanded hosts exceed N (0 = no limit; default 4096)")
+    p.add_argument("--max-pages", type=int, default=32,
+                   help="max nextCursor pages followed per list method (default 32)")
+    p.add_argument("--connect-scan", action="store_true",
+                   help="TCP-connect each host:port before probing paths; skip closed ports")
+    p.add_argument("--connect-timeout", type=float, default=0.4,
+                   help="timeout in seconds for --connect-scan (default 0.4)")
     p.add_argument("--full", action="store_true", help="also enumerate resources and prompts")
     p.add_argument("--no-transport-probe", action="store_true",
                    help="skip the read-only transport checks (DNS-rebinding, CORS, LAN exposure)")
@@ -382,6 +390,12 @@ def main(argv=None):
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+    if args.max_hosts < 0:
+        print("error: --max-hosts must be >= 0", file=sys.stderr)
+        return 2
+    if args.max_pages < 1:
+        print("error: --max-pages must be >= 1", file=sys.stderr)
+        return 2
 
     if args.no_color or args.format != "text" or not sys.stdout.isatty():
         C.disable()
@@ -416,7 +430,12 @@ def main(argv=None):
                          auth_probe=(args.auth_probe or args.full),
                          deep=(args.deep or args.read_resources), read_resources=args.read_resources,
                          deep_max_bytes=args.deep_max_bytes, deep_max_resources=args.deep_max_resources,
-                         transport_probe=not args.no_transport_probe)
+                         transport_probe=not args.no_transport_probe,
+                         max_hosts=args.max_hosts, max_list_pages=args.max_pages,
+                         connect_scan=args.connect_scan, connect_timeout=args.connect_timeout)
+    except HostLimitError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         print("\ninterrupted", file=sys.stderr)
         return 130
@@ -429,7 +448,8 @@ def main(argv=None):
         for spec in stdio_specs:
             try:
                 ep = probe_stdio(spec, timeout=args.stdio_timeout, full=args.full,
-                                 deep=(args.deep or args.read_resources))
+                                 deep=(args.deep or args.read_resources),
+                                 max_pages=args.max_pages)
             except KeyboardInterrupt:
                 break
             if ep:

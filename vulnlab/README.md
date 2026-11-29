@@ -47,6 +47,10 @@ directly into the stack's compose file so it shares the lab network.
 | `/mcp/rugpull` | rug-pull - tool definition changes when `MCPSWEEP_RUGPULL=1` (CVE-2025-54136 MCPoison). Scan before/after and `diff` |
 | `/mcp/tasks` | unauthenticated `tasks/*` on an otherwise-authenticated server (CVE-2026-52870 / 111767) |
 | `/mcp/secure-oauth`, `/mcp/safe`, `/mcp` | **clean controls** - mcpsweep should rank these low/benign |
+| `/mcp/page` | `nextCursor` pagination: `exec_shell` (and a sensitive resource / poisoned prompt) is on page 2 |
+| `/mcp/modern-strict` | modern-only server that returns 400 unless `Mcp-Method` matches the JSON-RPC method and `Mcp-Name` is set on `tools/call` / `resources/read` |
+| `/mcp/shadow` | separate server name offering `run-shell-command`, so tool shadowing fires across servers |
+| `/mcp/sse` | legacy HTTP+SSE (2024-11-05): `GET` emits an `endpoint` event; JSON-RPC is POSTed to `/mcp/sse/messages` and the response is a `message` event |
 
 ## Demonstrate against mcpsweep
 

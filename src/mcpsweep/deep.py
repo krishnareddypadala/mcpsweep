@@ -125,7 +125,7 @@ def scan_content(text):
 
 
 def run(ep, tools, resources, templates, prompts, read_resources,
-        proxy, timeout, insecure, headers, max_bytes, max_res):
+        proxy, timeout, insecure, headers, max_bytes, max_res, modern=False, rpc=None):
     tool_names = {t.get("name", "") for t in tools if isinstance(t, dict)}
     for ti, raw in zip(ep.tools, tools):
         if not isinstance(raw, dict) or ti is None:
@@ -163,22 +163,30 @@ def run(ep, tools, resources, templates, prompts, read_resources,
         _record(uri if isinstance(uri, str) else "", analyze_resource_uri(uri, True))
 
     if read_resources:
-        _read_and_scan(ep, resources, proxy, timeout, insecure, headers, max_bytes, max_res)
+        _read_and_scan(ep, resources, proxy, timeout, insecure, headers, max_bytes, max_res,
+                       modern=modern, rpc=rpc)
 
 
-def _read_and_scan(ep, resources, proxy, timeout, insecure, headers, max_bytes, max_res):
-    from .scanner import _rpc_retry
+def _read_and_scan(ep, resources, proxy, timeout, insecure, headers, max_bytes, max_res,
+                   modern=False, rpc=None):
+    """Fetch resource bodies. Modern servers require ``Mcp-Method`` / ``Mcp-Name``."""
+    from .scanner import _merge_headers, _modern_headers, _rpc_retry
     for r in resources[:max_res]:
         if not isinstance(r, dict):
             continue
         uri = r.get("uri")
         if not isinstance(uri, str) or not uri:
             continue
+        payload = {"jsonrpc": "2.0", "id": 9, "method": "resources/read",
+                   "params": {"uri": uri}}
+        extra = _modern_headers("resources/read", uri) if modern else None
         try:
-            resp = _rpc_retry(ep.url, {"jsonrpc": "2.0", "id": 9, "method": "resources/read",
-                                       "params": {"uri": uri}},
-                              proxy, timeout, ep.session_id, insecure, headers,
-                              max_bytes=max_bytes)
+            if rpc is not None:
+                resp = rpc(payload, max_bytes=max_bytes, extra_headers=extra)
+            else:
+                resp = _rpc_retry(ep.url, payload, proxy, timeout,
+                                  None if modern else ep.session_id, insecure,
+                                  _merge_headers(headers, extra), max_bytes=max_bytes)
         except Exception:
             continue
         body = resp.body if resp else None
