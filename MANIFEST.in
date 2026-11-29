@@ -1,0 +1,16 @@
+# Keep the sdist runnable as a test tree. vulnlab and the stdio fixture are
+# imported by pytest; without them an unpacked sdist skips or fails those tests.
+recursive-include tests *.py
+recursive-include vulnlab *.py
+recursive-include vulnlab *.md
+recursive-include vulnlab *.yml
+include vulnlab/Dockerfile
+recursive-include docs *.md
+recursive-include src *.py
+recursive-include src *.json
+include README.md
+include LICENSE
+include CHANGELOG.md
+include pyproject.toml
+include release-please-config.json
+include .release-please-manifest.json

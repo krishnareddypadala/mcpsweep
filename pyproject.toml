@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,16 +8,21 @@ version = "1.0.1"
 description = "Discovery and fingerprinting scanner for MCP-over-HTTP servers (tool enumeration + risk heuristics)."
 readme = "README.md"
 requires-python = ">=3.8"
-license = { text = "MIT" }
+license = "MIT"
 authors = [{ name = "mcpsweep contributors" }]
 keywords = ["mcp", "model-context-protocol", "security", "scanner", "discovery", "recon", "llm", "appsec"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: Information Technology",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Security",
     "Topic :: Internet",
 ]
@@ -44,3 +49,13 @@ mcpsweep = ["data/*.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]     # so tests can import the repo-root `vulnlab` package
+
+[tool.ruff]
+target-version = "py38"
+line-length = 110
+src = ["src", "tests", "vulnlab"]
+
+[tool.ruff.lint]
+select = ["E9", "F", "W"]
+# E501 is line length; the sources are wrapped for reading, not for an 88-col gate.
+ignore = ["E501"]
