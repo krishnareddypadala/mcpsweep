@@ -293,8 +293,12 @@ def test_config_lint_cli(tmp_path, capsys):
 # --- Tier 2: shadowing, weak session, plaintext-http -----------------------
 
 def test_tool_shadowing_across_servers():
+    """Same serverInfo on two paths is one server. A different name is not."""
     with running_vulnlab() as port:
-        eps = scan(["127.0.0.1"], ports=[port], paths=["/mcp/noauth", "/mcp/modern"])
+        same = scan(["127.0.0.1"], ports=[port], paths=["/mcp/noauth", "/mcp/modern"])
+        assert same and not any(
+            tf["class"] == "tool-shadowing" for e in same for tf in e.transport_findings)
+        eps = scan(["127.0.0.1"], ports=[port], paths=["/mcp/noauth", "/mcp/shadow"])
         shadowed = [e for e in eps
                     if any(tf["class"] == "tool-shadowing" for tf in e.transport_findings)]
         assert shadowed

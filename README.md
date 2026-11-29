@@ -96,7 +96,8 @@ mcpsweep 10.10.0.31 --ports 8090 --active --i-have-authorization    # verify BOL
 mcpsweep diff yesterday.json today.json --fail-on-drift
 
 # transport-security probes run by default (DNS-rebinding, CORS, LAN exposure,
-# sibling-endpoint auth gaps); turn them off with:
+# sibling-endpoint auth gaps). DNS-rebinding and CORS are reported for loopback
+# and LAN hosts; a public address is exposed by design. Turn the probes off with:
 mcpsweep 10.10.0.31 --ports 8090 --no-transport-probe
 
 # statically lint a local MCP client config for dangerous stdio servers + secrets
@@ -134,7 +135,10 @@ mcpsweep lint-config ~/.cursor/mcp.json ~/Library/Application\ Support/Claude/cl
 | `--active-log FILE` | audit log of every active tool call |
 | `--format`/`-f` | `text` (default), `json`, `md`, `sarif`, `html` |
 | `--verbose`/`-v` | explain probe misses: `-v` shows HTTP responses that weren't MCP (401, 404, redirect…), `-vv` also shows connection errors |
-| `--concurrency`/`-c` | parallel probes (default 16) |
+| `--concurrency`/`-c` | parallel probes and parallel enumeration (default 16) |
+| `--max-hosts` | refuse when a CIDR expands past N hosts (`0` = no limit, default 4096) |
+| `--max-pages` | `nextCursor` pages to follow per list call (default 32) |
+| `--connect-scan` | TCP-connect each host:port and skip closed ports before path probes |
 
 Exit codes: `0` found (or clean), `1` nothing found, `2` `--fail-on` threshold hit,
 `3` drift found (`diff --fail-on-drift`), `4` `--fail-on-policy` violation.
@@ -158,13 +162,17 @@ Reports **new / removed servers and tools**, **newly-poisoned** descriptions, an
 ## What it detects
 
 - **Live MCP endpoints** across many candidate paths/ports, via the legacy
-  `initialize` handshake **and** the modern stateless `server/discover`
-  (spec 2026-07-28) - so modern-only servers aren't missed (Streamable-HTTP and
-  SSE-framed responses). Dual-era servers are tagged.
+  `initialize` handshake, the legacy **HTTP+SSE** transport (GET `endpoint`
+  event, POST to that URL, responses on the stream), **and** the modern
+  stateless `server/discover` (spec 2026-07-28) - so modern-only and SSE-only
+  servers aren't missed. List calls follow `nextCursor`. Dual-era servers are
+  tagged. A wide CIDR is streamed instead of queued up front (`--max-hosts`
+  refuses anything past the default).
 - **Transport weaknesses** (read-only live probes): **DNS-rebinding** (foreign
-  `Host`/`Origin` accepted), **CORS** wildcard/reflected-with-credentials,
+  `Host`/`Origin` accepted) and **CORS** wildcard/reflected-with-credentials,
+  both only for loopback and LAN hosts (a public address is exposed by design),
   **LAN exposure** (unauthenticated on a private/LAN address - NeighborJack;
-  a public address is exposed by design and is not flagged),
+  a public address is not flagged),
   and **sibling-endpoint auth gaps** (one path protected, a sibling open).
 - **Known-vulnerable versions**: matches `serverInfo` against a **bundled,
   offline** advisory DB (no OSV/NVD calls).

@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import json
 
-from .scanner import _rpc_retry
+from .scanner import (
+    DEFAULT_MAX_LIST_PAGES, _init_payload, _list_pages, _modern_headers, make_post_rpc,
+)
 from .deep import SECRET_RE, PII_RE
 
 READ_HINTS = ("get", "list", "read", "lookup", "fetch", "show", "find", "search",
@@ -51,12 +53,12 @@ def _id_param(props, required):
     return None, None
 
 
-def _call(url, tool, args, session, proxy, timeout, insecure, headers, audit):
+def _call(rpc, tool, args, extra_headers, audit, url):
     payload = {"jsonrpc": "2.0", "id": 77, "method": "tools/call",
                "params": {"name": tool, "arguments": args}}
     text = ""
     try:
-        resp = _rpc_retry(url, payload, proxy, timeout, session, insecure, headers)
+        resp = rpc(payload, extra_headers=extra_headers)
     except Exception:
         resp = None
     body = resp.body if resp else None
@@ -71,14 +73,13 @@ def _call(url, tool, args, session, proxy, timeout, insecure, headers, audit):
     return text
 
 
-def run(ep, tier, proxy, timeout, insecure, headers, max_calls, dry_run, audit):
-    raw = _rpc_retry(ep.url, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
-                     proxy, timeout, ep.session_id, insecure, headers)
-    tools = (raw.body or {}).get("result", {}).get("tools", []) if raw and isinstance(raw.body, dict) else []
+def _run_calls(ep, rpc, tools, tier, max_calls, dry_run, audit, modern):
     budget = [max_calls]
     confirmed = 0
 
     for t in tools:
+        if not isinstance(t, dict):
+            continue
         name = t.get("name", "")
         tags = next((ti.tags for ti in ep.tools if ti.name == name), [])
         if tier < 2 and not is_safe_read(name, tags):
@@ -103,13 +104,13 @@ def run(ep, tier, proxy, timeout, insecure, headers, max_calls, dry_run, audit):
                     break
                 budget[0] -= 1
                 args = {p: (_benign(props.get(p)) if p != idp else v) for p in required}
-                responses.append(_call(ep.url, name, args, ep.session_id, proxy, timeout,
-                                       insecure, headers, audit))
+                extra = _modern_headers("tools/call", name) if modern else None
+                responses.append(_call(rpc, name, args, extra, audit, ep.url))
         else:
             budget[0] -= 1
             args = {p: _benign(props.get(p)) for p in required}
-            responses.append(_call(ep.url, name, args, ep.session_id, proxy, timeout,
-                                   insecure, headers, audit))
+            extra = _modern_headers("tools/call", name) if modern else None
+            responses.append(_call(rpc, name, args, extra, audit, ep.url))
 
         ok = [r for r in responses if r and not r.startswith("ERROR:")]
         # BOLA: distinct non-error records across ids, no auth
@@ -139,3 +140,31 @@ def run(ep, tier, proxy, timeout, insecure, headers, max_calls, dry_run, audit):
         elif ep.risk_score >= 35:
             ep.risk_level = "high"
     return ep
+
+
+def run(ep, tier, proxy, timeout, insecure, headers, max_calls, dry_run, audit):
+    """Call safe-read tools. Modern servers get ``Mcp-Method`` and ``Mcp-Name``.
+
+    Legacy HTTP+SSE endpoints are re-opened for the calls; the probe session
+    is already closed by the time active mode runs.
+    """
+    modern = ep.protocol_era == "modern"
+    if ep.transport == "http+sse":
+        from .sse import LegacySSESession
+        sess = LegacySSESession(ep.url, proxy, timeout, insecure, headers)
+        try:
+            if not sess.open():
+                return ep
+            try:
+                sess.request(_init_payload())
+                sess.request({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            except Exception:
+                pass
+            tools, _trunc = _list_pages(sess.request, "tools/list", "tools",
+                                        DEFAULT_MAX_LIST_PAGES, modern)
+            return _run_calls(ep, sess.request, tools, tier, max_calls, dry_run, audit, modern)
+        finally:
+            sess.close()
+    rpc = make_post_rpc(ep.url, ep.session_id, proxy, timeout, insecure, headers, modern=modern)
+    tools, _trunc = _list_pages(rpc, "tools/list", "tools", DEFAULT_MAX_LIST_PAGES, modern)
+    return _run_calls(ep, rpc, tools, tier, max_calls, dry_run, audit, modern)
