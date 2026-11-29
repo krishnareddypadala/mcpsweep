@@ -383,49 +383,42 @@ class Handler(BaseHTTPRequestHandler):
         host = self.headers.get("Host") or f"127.0.0.1:{self.server.server_address[1]}"
         return f"http://{host}"
 
-    def _chunk(self, data):
-        if isinstance(data, str):
-            data = data.encode()
-        self.wfile.write(b"%X\r\n" % len(data))
-        self.wfile.write(data)
-        self.wfile.write(b"\r\n")
-        self.wfile.flush()
-
     def _sse_stream(self):
         """2024-11-05 HTTP+SSE: one long-lived GET, responses written as events.
 
-        Chunked framing so a client can read the endpoint event before the
-        stream ends. A keepalive comment lets us notice a closed client.
+        HTTP/1.0 and no Content-Length: the body is the stream, and a client
+        can read the endpoint event before the handler returns. Chunked
+        HTTP/1.1 was dropped because a parallel sweep on Windows never saw
+        that first event. A keepalive comment lets us notice a closed client.
         """
         sid = uuid.uuid4().hex
         q = queue.Queue()
         with _SSE_LOCK:
             _SSE[sid] = q
-        self.protocol_version = "HTTP/1.1"
+        self.protocol_version = "HTTP/1.0"
+        self.close_connection = True
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
-            self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
-            self._chunk("event: endpoint\ndata: /mcp/sse/messages?session_id=%s\n\n" % sid)
+            self.wfile.write(
+                ("event: endpoint\ndata: /mcp/sse/messages?session_id=%s\n\n" % sid).encode())
+            self.wfile.flush()
             while True:
                 try:
                     msg = q.get(timeout=0.5)
                 except queue.Empty:
-                    self._chunk(": ka\n\n")
+                    self.wfile.write(b": ka\n\n")
+                    self.wfile.flush()
                     continue
-                self._chunk(msg)
+                self.wfile.write(msg)
+                self.wfile.flush()
         except Exception:
             pass
         finally:
             with _SSE_LOCK:
                 _SSE.pop(sid, None)
-            try:
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
-            except Exception:
-                pass
 
     def _read_json(self):
         n = int(self.headers.get("Content-Length", 0) or 0)
@@ -624,12 +617,18 @@ class Handler(BaseHTTPRequestHandler):
         return uuid.uuid4().hex
 
 
+class LabServer(ThreadingHTTPServer):
+    # A full-lab scan opens many connections at once. The default backlog (5)
+    # refuses the long-lived SSE GET on Windows while the other probes are
+    # still in flight.
+    request_queue_size = 128
+    daemon_threads = True
+
+
 def build_server(host, port):
-    srv = ThreadingHTTPServer((host, port), Handler)
-    # A legacy-SSE GET stays open for the life of the scan. Daemon threads let
-    # the process exit when the listener stops, instead of waiting on that GET.
-    srv.daemon_threads = True
-    return srv
+    # daemon_threads is also set on the class: a legacy-SSE GET stays open for
+    # the life of the scan, and the process must still be able to exit.
+    return LabServer((host, port), Handler)
 
 
 def main(argv=None):

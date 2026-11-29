@@ -154,8 +154,16 @@ class LegacySSESession:
             while not self._closed and resp is not None:
                 try:
                     line = resp.readline()
-                except (socket.timeout, TimeoutError):
+                except (socket.timeout, TimeoutError, BlockingIOError, InterruptedError):
+                    # A timed-out or would-block read is not EOF. Windows raises
+                    # these while a chunked or just-opened stream is still live.
                     continue
+                except OSError as ex:
+                    # WSAEWOULDBLOCK / WSAETIMEDOUT, and the POSIX equivalents.
+                    if getattr(ex, "winerror", None) in (10035, 10060) or ex.errno in (
+                            11, 35, 60, 10035, 10060):
+                        continue
+                    break
                 except Exception:
                     break
                 if not line:

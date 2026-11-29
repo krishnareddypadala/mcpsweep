@@ -493,24 +493,32 @@ def _sse_candidate(path, response):
 
 
 def _probe_legacy_sse(url, host, port, path, scheme, proxy, timeout, insecure, headers):
+    """Open a legacy SSE stream and confirm it with ``initialize``.
+
+    One retry covers a burst against a small listen backlog (the Windows
+    full-lab scan refused the long-lived GET while other probes were in flight).
+    """
     from .sse import LegacySSESession
-    sess = LegacySSESession(url, proxy, timeout, insecure, headers)
-    try:
-        if not sess.open():
-            return None
+    for attempt in range(2):
+        sess = LegacySSESession(url, proxy, timeout, insecure, headers)
         try:
-            r = sess.request(_init_payload())
-        except Exception:
-            return None
-        ep = _endpoint_from_init(url, host, port, path, scheme, r, _sent_credentials(headers))
-        if ep is None:
-            return None
-        ep.transport = "http+sse"
-        if sess.session_id:
-            ep.session_id = sess.session_id
-        return ep
-    finally:
-        sess.close()
+            if not sess.open():
+                continue
+            try:
+                r = sess.request(_init_payload())
+            except Exception:
+                r = None
+            ep = _endpoint_from_init(url, host, port, path, scheme, r, _sent_credentials(headers)) if r else None
+            if ep is not None:
+                ep.transport = "http+sse"
+                if sess.session_id:
+                    ep.session_id = sess.session_id
+                return ep
+        finally:
+            sess.close()
+        if attempt == 0:
+            time.sleep(0.2)
+    return None
 
 
 def _tag_dual_era(ep, url, proxy, timeout, insecure, headers, retries):
