@@ -110,42 +110,59 @@ def probe_transport(ep, proxy=None, timeout=8.0, insecure=False, headers=None):
         ep.transport_findings.append({"class": cls, "detail": detail})
         ep.add_finding(cls, f"{cls}: {detail}")
 
+    # DNS-rebinding and CORS are browser-pivot bugs: a page the victim opens
+    # can reach a server the browser can already address. That is loopback and
+    # LAN hosts. A public address is exposed by design (same distinction 1.0.1
+    # made for NeighborJack, which is LAN-only; rebinding also includes
+    # loopback, where the classic attack lands).
+    pivot = _is_loopback(ep.host) or _lan_scope(ep.host)
+
     # 1) DNS-rebinding / Host+Origin validation --------------------------------
-    if ep.protocol_era == "modern":
-        payload = _discover_payload()
-        base = _merge_headers(headers, _modern_headers("server/discover"))
-    else:
-        payload = _init_payload()
-        base = dict(headers or {})
-    import json as _json
-    spoof = _merge_headers(base, {"Content-Type": "application/json",
-                                  "Accept": "application/json, text/event-stream",
-                                  "Host": _EVIL_HOST, "Origin": _EVIL_ORIGIN})
-    status, h, raw = _raw(ep.url, "POST", proxy, timeout, insecure, spoof,
-                          data=_json.dumps(payload).encode())
-    if status is not None and status < 400:
-        body = _parse_body(raw, h.get("content-type", ""))
-        accepted = isinstance(body, dict) and isinstance(body.get("result"), dict)
+    if pivot:
+        if ep.protocol_era == "modern":
+            payload = _discover_payload()
+            base = _merge_headers(headers, _modern_headers("server/discover"))
+        else:
+            payload = _init_payload()
+            base = dict(headers or {})
+        import json as _json
+        spoof = _merge_headers(base, {"Content-Type": "application/json",
+                                      "Accept": "application/json, text/event-stream",
+                                      "Host": _EVIL_HOST, "Origin": _EVIL_ORIGIN})
+        if ep.transport == "http+sse":
+            # The GET URL rejects POST. Speak the legacy stream and put the
+            # foreign Host/Origin on the message POST.
+            from .sse import post_via_sse
+            resp = post_via_sse(ep.url, payload, proxy, timeout, insecure,
+                                headers, spoof)
+            body = resp.body if resp is not None else None
+            accepted = isinstance(body, dict) and isinstance(body.get("result"), dict)
+        else:
+            status, h, raw = _raw(ep.url, "POST", proxy, timeout, insecure, spoof,
+                                  data=_json.dumps(payload).encode())
+            body = _parse_body(raw, h.get("content-type", "")) if status is not None and status < 400 else None
+            accepted = isinstance(body, dict) and isinstance(body.get("result"), dict)
         if accepted:
             add("dns-rebinding",
                 f"accepts a foreign Origin/Host ({_EVIL_HOST}) with no validation "
                 f"(browser-pivot / DNS-rebinding risk)")
 
     # 2) CORS -----------------------------------------------------------------
-    cstatus, ch, _ = _raw(ep.url, "OPTIONS", proxy, timeout, insecure,
-                          _merge_headers(headers, {"Origin": _EVIL_ORIGIN,
-                                                   "Access-Control-Request-Method": "POST"}))
-    acao = ch.get("access-control-allow-origin", "")
-    acac = (ch.get("access-control-allow-credentials", "") or "").lower() == "true"
-    if acao == "*":
-        add("cors-wildcard", "Access-Control-Allow-Origin: * (any site can call this server)")
-    elif acao and acao == _EVIL_ORIGIN:
-        if acac:
-            add("cors-reflect-credentials",
-                "reflects an arbitrary Origin AND allows credentials "
-                "(cross-site tool execution with the victim's cookies)")
-        else:
-            add("cors-reflect", "reflects an arbitrary Origin in Access-Control-Allow-Origin")
+    if pivot:
+        _cstatus, ch, _ = _raw(ep.url, "OPTIONS", proxy, timeout, insecure,
+                               _merge_headers(headers, {"Origin": _EVIL_ORIGIN,
+                                                        "Access-Control-Request-Method": "POST"}))
+        acao = ch.get("access-control-allow-origin", "")
+        acac = (ch.get("access-control-allow-credentials", "") or "").lower() == "true"
+        if acao == "*":
+            add("cors-wildcard", "Access-Control-Allow-Origin: * (any site can call this server)")
+        elif acao and acao == _EVIL_ORIGIN:
+            if acac:
+                add("cors-reflect-credentials",
+                    "reflects an arbitrary Origin AND allows credentials "
+                    "(cross-site tool execution with the victim's cookies)")
+            else:
+                add("cors-reflect", "reflects an arbitrary Origin in Access-Control-Allow-Origin")
 
     # 3) LAN exposure (NeighborJack) ------------------------------------------
     #    Only for private/LAN-scoped hosts - a public FQDN/IP is exposed by

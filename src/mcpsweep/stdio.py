@@ -17,8 +17,9 @@ import subprocess
 import threading
 import time
 
-from .scanner import (MCPEndpoint, POISON_RE, PROTOCOL_VERSION, _analyze_tool, _score,
-                      _server_identity, _capability_names, _instructions_text)
+from .scanner import (MCPEndpoint, POISON_RE, PROTOCOL_VERSION, _analyze_tool, _consume_pages,
+                      _score, _server_identity, _capability_names, _instructions_text,
+                      DEFAULT_MAX_LIST_PAGES)
 
 
 def _resolve_argv(spec):
@@ -104,7 +105,7 @@ class _StdioClient:
                 pass
 
 
-def probe_stdio(spec, timeout=20.0, full=False, deep=False):
+def probe_stdio(spec, timeout=20.0, full=False, deep=False, max_pages=DEFAULT_MAX_LIST_PAGES):
     """Spawn one stdio MCP server and return an enumerated MCPEndpoint (or None).
 
     ``spec`` = {"command": str, "args": [str], "env": {..}, "cwd": str, "name": str}.
@@ -142,13 +143,22 @@ def probe_stdio(spec, timeout=20.0, full=False, deep=False):
         ep.add_finding("discovery", "stdio server executes local code - supply-chain risk (MCP04)")
 
         cli.notify("notifications/initialized")
+        rid = [2]
 
-        def _listed(msg, key):
+        def _fetch(method, key, cursor):
+            msg = cli.request(method, {"cursor": cursor} if cursor else {}, rid[0])
+            rid[0] += 1
             result = msg.get("result") if isinstance(msg, dict) else None
-            items = result.get(key) if isinstance(result, dict) else None
-            return items if isinstance(items, list) else []
+            if not isinstance(result, dict):
+                return [], None
+            items = result.get(key)
+            nxt = result.get("nextCursor")
+            return (items if isinstance(items, list) else []), (nxt if isinstance(nxt, str) else None)
 
-        raw_tools = [t for t in _listed(cli.request("tools/list", {}, 2), "tools") if isinstance(t, dict)]
+        raw_tools, trunc = _consume_pages(lambda cursor: _fetch("tools/list", "tools", cursor), max_pages)
+        if trunc:
+            ep.add_finding("discovery", "tools/list truncated at the page cap (nextCursor still set)")
+        raw_tools = [t for t in raw_tools if isinstance(t, dict)]
         for t in raw_tools:
             info = _analyze_tool(t)
             if info is not None:
@@ -168,12 +178,19 @@ def probe_stdio(spec, timeout=20.0, full=False, deep=False):
                 if cd:
                     ep.add_finding("confused-deputy", "confused-deputy: " + cd)
         if full:
+            resources, rtrunc = _consume_pages(
+                lambda cursor: _fetch("resources/list", "resources", cursor), max_pages)
+            prompts, ptrunc = _consume_pages(
+                lambda cursor: _fetch("prompts/list", "prompts", cursor), max_pages)
+            if rtrunc:
+                ep.add_finding("discovery",
+                               "resources/list truncated at the page cap (nextCursor still set)")
+            if ptrunc:
+                ep.add_finding("discovery",
+                               "prompts/list truncated at the page cap (nextCursor still set)")
             ep.resources = [r.get("uri", r.get("name", "?"))
-                            for r in _listed(cli.request("resources/list", {}, 3), "resources")
-                            if isinstance(r, dict)]
-            ep.prompts = [p.get("name", "?")
-                          for p in _listed(cli.request("prompts/list", {}, 4), "prompts")
-                          if isinstance(p, dict)]
+                            for r in resources if isinstance(r, dict)]
+            ep.prompts = [p.get("name", "?") for p in prompts if isinstance(p, dict)]
         _score(ep)
         return ep
     finally:

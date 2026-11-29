@@ -1,9 +1,10 @@
 """Core discovery + fingerprinting logic for mcpsweep.
 
 Stdlib only. Speaks MCP's Streamable-HTTP JSON-RPC transport (and parses
-SSE-framed responses), performs the ``initialize`` handshake to confirm and
-fingerprint an endpoint, then enumerates tools / resources / prompts and scores
-them with lightweight risk heuristics.
+SSE-framed responses), the legacy HTTP+SSE transport (GET ``endpoint`` event,
+POST to that URL, responses on the stream), and the ``initialize`` /
+``server/discover`` handshakes. It then enumerates tools / resources / prompts
+— following ``nextCursor`` — and scores them with lightweight risk heuristics.
 
 The scanner is strictly read-only: it never calls ``tools/call``.
 """
@@ -18,7 +19,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -30,6 +32,15 @@ _DISCOVER_SERVERINFO_KEY = "io.modelcontextprotocol/serverInfo"
 _DISCOVER_PROTOVER_KEY = "io.modelcontextprotocol/protocolVersion"
 
 DEFAULT_PORTS = [8090, 8000, 8080, 3000, 5000, 8888, 9000, 9099]
+
+#: Stop following ``nextCursor`` after this many pages so a cursor loop cannot
+#: pin a scan. ``tools/list`` / ``resources/list`` / ``prompts/list`` all use it.
+DEFAULT_MAX_LIST_PAGES = 32
+
+#: Refuse a sweep whose host expansion exceeds this, unless the caller passes
+#: a higher ``max_hosts`` (``0`` means no limit). A /12 is about a million
+#: hosts and used to materialise every path job before the first probe.
+DEFAULT_MAX_HOSTS = 4096
 DEFAULT_PATHS = [
     "/mcp", "/mcp/", "/mcp/api", "/mcp/db", "/mcp/http", "/mcp/v1",
     "/sse", "/mcp/sse", "/api/mcp", "/message", "/messages", "/mcp_message",
@@ -443,10 +454,63 @@ def _fingerprint(url, host, port, path, scheme, proxy, timeout, insecure,
             on_diag(url, None, f"connection error: {type(ex).__name__}")
         return None
     ep = _endpoint_from_discover(url, host, port, path, scheme, r_disc, _sent_credentials(headers))
-    if ep is None and on_diag:
+    if ep is not None:
+        return ep
+
+    # 3) legacy HTTP+SSE (2024-11-05): GET yields an ``endpoint`` event, JSON-RPC
+    # is POSTed there, and the result comes back on the SSE stream. A POST-only
+    # probe never sees these servers (they answer POST with 405).
+    if _sse_candidate(path, r_init) or _sse_candidate(path, r_disc):
+        ep = _probe_legacy_sse(url, host, port, path, scheme, proxy, timeout,
+                               insecure, headers)
+        if ep is not None:
+            return ep
+
+    if on_diag:
         # report whichever response was more informative
         on_diag(url, r_init.status, _why_not_mcp(r_init))
     return ep
+
+
+def _sse_candidate(path, response):
+    """True when a failed POST is worth a bounded legacy-SSE GET.
+
+    Every dead path must not grow a second request. Try when the path looks
+    like an SSE mount, the server rejected the method, or it already spoke
+    ``text/event-stream``.
+    """
+    if response is None:
+        return False
+    if "sse" in (path or "").lower():
+        return True
+    if getattr(response, "status", None) == 405:
+        return True
+    ct = ""
+    headers = getattr(response, "headers", None) or {}
+    if isinstance(headers, dict):
+        ct = headers.get("content-type", "") or ""
+    return "text/event-stream" in ct.lower()
+
+
+def _probe_legacy_sse(url, host, port, path, scheme, proxy, timeout, insecure, headers):
+    from .sse import LegacySSESession
+    sess = LegacySSESession(url, proxy, timeout, insecure, headers)
+    try:
+        if not sess.open():
+            return None
+        try:
+            r = sess.request(_init_payload())
+        except Exception:
+            return None
+        ep = _endpoint_from_init(url, host, port, path, scheme, r, _sent_credentials(headers))
+        if ep is None:
+            return None
+        ep.transport = "http+sse"
+        if sess.session_id:
+            ep.session_id = sess.session_id
+        return ep
+    finally:
+        sess.close()
 
 
 def _tag_dual_era(ep, url, proxy, timeout, insecure, headers, retries):
@@ -557,7 +621,7 @@ def _endpoint_from_init(url, host, port, path, scheme, r, sent_auth):
     instr = _instructions_text(result.get("instructions"))
     ep = MCPEndpoint(
         url=url, host=host, port=port, path=path, scheme=scheme,
-        transport="sse" if "sse" in path else "streamable-http",
+        transport="streamable-http",
         server_name=name, server_version=ver,
         protocol=_protocol_str(result.get("protocolVersion")), protocol_era="legacy",
         capabilities=_capability_names(result.get("capabilities")),
@@ -598,7 +662,7 @@ def _endpoint_from_discover(url, host, port, path, scheme, r, sent_auth):
     cache_scope = result.get("cacheScope", "")
     ep = MCPEndpoint(
         url=url, host=host, port=port, path=path, scheme=scheme,
-        transport="sse" if "sse" in path else "streamable-http",
+        transport="streamable-http",
         server_name=name, server_version=ver,
         protocol=_protocol_str(versions[0]) if versions and isinstance(versions[0], str)
         else MODERN_PROTOCOL,
@@ -642,19 +706,74 @@ def _notify_initialized(url, sid, proxy, timeout, insecure, headers):
         pass
 
 
-def _list(url, method, key, sid, proxy, timeout, insecure, headers, retries=2, modern=False):
-    h = _merge_headers(headers, _modern_headers(method)) if modern else headers
-    try:
-        r = _rpc_retry(url, {"jsonrpc": "2.0", "id": 2, "method": method, "params": {}},
-                       proxy, timeout, None if modern else sid, insecure, h, retries)
-    except Exception:
-        return []
-    body = r.body if isinstance(getattr(r, "body", None), dict) else None
-    result = body.get("result") if isinstance(body, dict) else None
-    if not isinstance(result, dict):
-        return []
-    items = result.get(key) or []
-    return items if isinstance(items, list) else []
+def make_post_rpc(url, session, proxy, timeout, insecure, headers, retries=2, modern=False):
+    """Return ``rpc(payload, max_bytes=None, extra_headers=None) -> _Resp``.
+
+    Modern servers are stateless: no ``MCP-Session-Id``. Callers add
+    ``Mcp-Method`` / ``Mcp-Name`` via ``extra_headers``.
+    """
+    sid = None if modern else session
+
+    def rpc(payload, max_bytes=None, extra_headers=None):
+        h = _merge_headers(headers, extra_headers)
+        return _rpc_retry(url, payload, proxy, timeout, sid, insecure, h, retries,
+                          max_bytes=max_bytes)
+
+    return rpc
+
+
+def _consume_pages(fetch, max_pages):
+    """Follow ``nextCursor`` until it stops, repeats, or the page cap is hit.
+
+    ``fetch(cursor)`` returns ``(items, next_cursor)``. ``cursor`` is None on
+    the first page. The second return value is True when the cap stopped the
+    walk while the server still offered another page.
+    """
+    if not max_pages or max_pages < 1:
+        max_pages = DEFAULT_MAX_LIST_PAGES
+    max_pages = min(int(max_pages), 500)
+    items = []
+    cursor = None
+    seen = set()
+    for _ in range(max_pages):
+        batch, nxt = fetch(cursor)
+        if isinstance(batch, list):
+            items.extend(batch)
+        if not isinstance(nxt, str) or not nxt or nxt in seen:
+            return items, False
+        seen.add(nxt)
+        cursor = nxt
+    return items, True
+
+
+def _list_pages(rpc, method, key, max_pages, modern):
+    """List one MCP collection, following ``nextCursor`` through ``rpc``."""
+
+    def fetch(cursor):
+        params = {"cursor": cursor} if cursor else {}
+        extra = _modern_headers(method) if modern else None
+        try:
+            r = rpc({"jsonrpc": "2.0", "id": 2, "method": method, "params": params},
+                    extra_headers=extra)
+        except Exception:
+            return [], None
+        body = r.body if isinstance(getattr(r, "body", None), dict) else None
+        result = body.get("result") if isinstance(body, dict) else None
+        if not isinstance(result, dict):
+            return [], None
+        batch = result.get(key) or []
+        nxt = result.get("nextCursor")
+        return (batch if isinstance(batch, list) else []), (nxt if isinstance(nxt, str) else None)
+
+    return _consume_pages(fetch, max_pages)
+
+
+def _note_truncated(ep, method, truncated):
+    if truncated:
+        ep.add_finding(
+            "discovery",
+            f"{method} truncated at the page cap (nextCursor still set)",
+        )
 
 
 def _tool_signature(t):
@@ -729,9 +848,62 @@ def _analyze_tool(t):
                     hidden_chars=hidden, signature=signature)
 
 
+def _fill_lists(ep, rpc, modern, full, deep, read_resources, proxy, timeout, insecure,
+                headers, deep_max_bytes, deep_max_resources, max_pages):
+    """Enumerate tools and, when asked, resources / prompts / templates via ``rpc``."""
+    raw_tools, trunc = _list_pages(rpc, "tools/list", "tools", max_pages, modern)
+    _note_truncated(ep, "tools/list", trunc)
+    raw_tools = [t for t in raw_tools if isinstance(t, dict)]
+    for raw in raw_tools:
+        info = _analyze_tool(raw)
+        if info is not None:
+            ep.tools.append(info)
+
+    res, pr, templates = [], [], []
+    if full or deep:
+        res, trunc = _list_pages(rpc, "resources/list", "resources", max_pages, modern)
+        _note_truncated(ep, "resources/list", trunc)
+        res = [r for r in res if isinstance(r, dict)]
+        ep.resources = [_listing_label(r, "uri", "name") for r in res]
+        for r in res:
+            try:
+                blob = json.dumps(r)
+            except (TypeError, ValueError):
+                continue
+            if POISON_RE.search(blob):
+                ep.add_finding("poisoned-resource",
+                               f"resource looks POISONED: {_listing_label(r, 'uri', 'name')}")
+        pr, trunc = _list_pages(rpc, "prompts/list", "prompts", max_pages, modern)
+        _note_truncated(ep, "prompts/list", trunc)
+        pr = [p for p in pr if isinstance(p, dict)]
+        ep.prompts = [_listing_label(p, "name") for p in pr]
+        for p in pr:
+            try:
+                blob = json.dumps(p)
+            except (TypeError, ValueError):
+                continue
+            if POISON_RE.search(blob):
+                ep.add_finding("poisoned-resource",
+                               f"prompt looks POISONED: {_listing_label(p, 'name')}")
+
+    if deep:
+        templates, trunc = _list_pages(rpc, "resources/templates/list", "resourceTemplates",
+                                      max_pages, modern)
+        _note_truncated(ep, "resources/templates/list", trunc)
+        templates = [t for t in templates if isinstance(t, dict)]
+        from . import deep as _deep
+        _deep.run(ep, raw_tools, res, templates, pr, read_resources,
+                  proxy, timeout, insecure, headers, deep_max_bytes, deep_max_resources,
+                  modern=modern, rpc=rpc)
+
+    _score(ep)
+    return ep
+
+
 def enumerate_endpoint(ep, proxy=None, timeout=8.0, insecure=False, full=False,
                        headers=None, auth_probe=False, deep=False, read_resources=False,
-                       deep_max_bytes=65536, deep_max_resources=50, transport_probe=True):
+                       deep_max_bytes=65536, deep_max_resources=50, transport_probe=True,
+                       max_list_pages=DEFAULT_MAX_LIST_PAGES):
     if transport_probe and ep.transport != "stdio":
         from .transport import probe_transport
         probe_transport(ep, proxy, timeout, insecure, headers)
@@ -745,51 +917,34 @@ def enumerate_endpoint(ep, proxy=None, timeout=8.0, insecure=False, full=False,
         _score(ep)
         return ep
     modern = ep.protocol_era == "modern"
+    if ep.transport == "http+sse":
+        from .sse import LegacySSESession
+        sess = LegacySSESession(ep.url, proxy, timeout, insecure, headers)
+        try:
+            if not sess.open():
+                _score(ep)
+                return ep
+            try:
+                sess.request(_init_payload())
+            except Exception:
+                pass
+            if sess.session_id:
+                ep.session_id = sess.session_id
+            try:
+                sess.request({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            except Exception:
+                pass
+            return _fill_lists(ep, sess.request, modern, full, deep, read_resources,
+                               proxy, timeout, insecure, headers, deep_max_bytes,
+                               deep_max_resources, max_list_pages)
+        finally:
+            sess.close()
+
     if not modern:
         _notify_initialized(ep.url, ep.session_id, proxy, timeout, insecure, headers)
-
-    raw_tools = [t for t in _list(ep.url, "tools/list", "tools", ep.session_id, proxy, timeout,
-                                  insecure, headers, modern=modern) if isinstance(t, dict)]
-    for raw in raw_tools:
-        info = _analyze_tool(raw)
-        if info is not None:
-            ep.tools.append(info)
-
-    res = pr = templates = []
-    if full or deep:
-        res = [r for r in _list(ep.url, "resources/list", "resources", ep.session_id, proxy,
-                                timeout, insecure, headers, modern=modern) if isinstance(r, dict)]
-        ep.resources = [_listing_label(r, "uri", "name") for r in res]
-        for r in res:
-            try:
-                blob = json.dumps(r)
-            except (TypeError, ValueError):
-                continue
-            if POISON_RE.search(blob):
-                ep.add_finding("poisoned-resource",
-                               f"resource looks POISONED: {_listing_label(r, 'uri', 'name')}")
-        pr = [p for p in _list(ep.url, "prompts/list", "prompts", ep.session_id, proxy, timeout,
-                               insecure, headers, modern=modern) if isinstance(p, dict)]
-        ep.prompts = [_listing_label(p, "name") for p in pr]
-        for p in pr:
-            try:
-                blob = json.dumps(p)
-            except (TypeError, ValueError):
-                continue
-            if POISON_RE.search(blob):
-                ep.add_finding("poisoned-resource",
-                               f"prompt looks POISONED: {_listing_label(p, 'name')}")
-
-    if deep:
-        templates = [t for t in _list(ep.url, "resources/templates/list", "resourceTemplates",
-                                     ep.session_id, proxy, timeout, insecure, headers, modern=modern)
-                     if isinstance(t, dict)]
-        from . import deep as _deep
-        _deep.run(ep, raw_tools, res, templates, pr, read_resources,
-                  proxy, timeout, insecure, headers, deep_max_bytes, deep_max_resources)
-
-    _score(ep)
-    return ep
+    rpc = make_post_rpc(ep.url, ep.session_id, proxy, timeout, insecure, headers, modern=modern)
+    return _fill_lists(ep, rpc, modern, full, deep, read_resources, proxy, timeout,
+                       insecure, headers, deep_max_bytes, deep_max_resources, max_list_pages)
 
 
 def _listing_label(item, *keys):
@@ -929,25 +1084,154 @@ def _score(ep):
 _URL_RE = re.compile(r"^https?://", re.I)
 
 
-def expand_targets(targets):
-    out = []
+class HostLimitError(ValueError):
+    """Host expansion is larger than ``--max-hosts`` and was not scanned."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        super().__init__(
+            "host expansion exceeds --max-hosts %d (a /12 is about a million hosts "
+            "and would queue every path before the first probe). Re-run with a higher "
+            "--max-hosts, or --max-hosts 0 for no limit." % limit)
+
+
+def _needs_host_dedup(targets):
+    n = 0
     for t in targets:
-        t = t.strip()
-        if not t:
+        if str(t).strip():
+            n += 1
+        if n > 1:
+            return True
+    return False
+
+
+def _iter_hosts(targets, exclude=()):
+    """Yield expanded hosts one at a time.
+
+    A single CIDR is not stored. Overlapping targets are deduped. URL targets
+    are ignored here; the sweep probes those exactly.
+    """
+    exclude = {str(e).strip() for e in (exclude or ()) if str(e).strip()}
+    seen = set() if _needs_host_dedup(targets) else None
+    for raw in targets:
+        t = str(raw).strip()
+        if not t or _URL_RE.match(t):
             continue
         try:
             net = ipaddress.ip_network(t, strict=False)
-            if net.num_addresses > 1:
-                out.extend(str(ip) for ip in net.hosts())
-                continue
         except ValueError:
-            pass
-        out.append(t)
-    seen, uniq = set(), []
-    for h in out:
-        if h not in seen:
-            seen.add(h); uniq.append(h)
-    return uniq
+            seq = (t,)
+        else:
+            if net.num_addresses > 1:
+                seq = (str(ip) for ip in net.hosts())
+            else:
+                seq = (t,)
+        for h in seq:
+            if h in exclude:
+                continue
+            if seen is not None:
+                if h in seen:
+                    continue
+                seen.add(h)
+            yield h
+
+
+def _host_upper_bound(targets):
+    """Cheap over-estimate of how many hosts ``targets`` expand to.
+
+    Network and broadcast addresses are counted for prefixes, so the number
+    is slightly high. That only makes the guard refuse a touch earlier; the
+    exact walk confirms before a scan is aborted.
+    """
+    upper = 0
+    for raw in targets:
+        t = str(raw).strip()
+        if not t or _URL_RE.match(t):
+            continue
+        try:
+            net = ipaddress.ip_network(t, strict=False)
+        except ValueError:
+            upper += 1
+            continue
+        upper += net.num_addresses if net.num_addresses > 1 else 1
+    return upper
+
+
+def _enforce_max_hosts(targets, exclude, max_hosts):
+    """Raise ``HostLimitError`` before any probe when expansion is past the cap.
+
+    ``max_hosts`` of 0 or None means no limit. The exact count stops at
+    ``max_hosts + 1`` and does not materialise the rest of a /12.
+    """
+    if not max_hosts or max_hosts < 0:
+        return
+    if _host_upper_bound(targets) <= max_hosts:
+        return
+    n = 0
+    for _ in _iter_hosts(targets, exclude):
+        n += 1
+        if n > max_hosts:
+            raise HostLimitError(max_hosts)
+
+
+def expand_targets(targets, max_hosts=None):
+    """Expand CIDRs to host strings.
+
+    Prefer :func:`_iter_hosts` for large prefixes. This list form is kept for
+    callers and tests that expand a small net. ``max_hosts`` raises
+    ``HostLimitError`` instead of building a huge list.
+    """
+    _enforce_max_hosts(targets, (), max_hosts)
+    return list(_iter_hosts(targets, ()))
+
+
+def iter_probe_jobs(targets, ports, paths, schemes=("http",), exclude=(), connect_scan=False,
+                    max_hosts=None):
+    """Yield probe jobs for ``targets`` without building the full job list.
+
+    Each job is ``("url", url)``, ``("checkurl", url)``, ``("check", host, port)``
+    or ``("hpp", host, port, path, scheme)``. ``check`` jobs exist only for
+    ``connect_scan``: the sweep connects once per host:port and only then
+    enqueues that port's paths.
+    """
+    exclude = set(exclude or ())
+    _enforce_max_hosts(
+        [t for t in targets if not _URL_RE.match(str(t).strip())],
+        exclude, max_hosts,
+    )
+    paths = paths or DEFAULT_PATHS
+    for raw in targets:
+        t = str(raw).strip()
+        if not t or not _URL_RE.match(t):
+            continue
+        yield ("checkurl", t) if connect_scan else ("url", t)
+    host_targets = [str(t).strip() for t in targets if str(t).strip() and not _URL_RE.match(str(t).strip())]
+    for h in _iter_hosts(host_targets, exclude):
+        for port in ports:
+            if connect_scan:
+                yield ("check", h, port)
+                continue
+            for path in paths:
+                for scheme in schemes:
+                    yield ("hpp", h, port, path, scheme)
+
+
+def _tcp_open(host, port, timeout):
+    """True when a TCP handshake to ``host:port`` succeeds within ``timeout``."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def _url_host_port(url):
+    u = urllib.parse.urlparse(url)
+    host = u.hostname or ""
+    if not host:
+        return "", None
+    port = u.port or (443 if (u.scheme or "http") == "https" else 80)
+    return host, port
 
 
 def _canonical_path(path):
@@ -1021,25 +1305,54 @@ def _weak_session(sid):
     return False
 
 
+def _shadow_key(ep):
+    """Identity of one MCP server, ignoring URL path.
+
+    The same server mounted at ``/mcp`` and ``/sse`` is one server. A different
+    name, version, host, or port is a different server — the shadowing case.
+    Unknown names stay per-URL so two unidentified endpoints are not collapsed.
+    """
+    name = ep.server_name or ""
+    if name in ("", "?", "(auth required)"):
+        return ("url", ep.url)
+    return ("id", ep.scheme, (ep.host or "").lower(), ep.port, name, ep.server_version or "")
+
+
 def _flag_tool_shadowing(found):
     """A tool name offered by more than one distinct server can be used by a
-    malicious server to shadow/override a trusted one (Invariant; OWASP MCP03)."""
+    malicious server to shadow/override a trusted one (Invariant; OWASP MCP03).
+
+    Paths of the same server do not count: dedupe misses them when the tool
+    sets differ slightly, and that used to flag a server against itself.
+    """
     from collections import defaultdict
-    owners = defaultdict(set)
+    owners = defaultdict(set)          # tool name -> shadow keys
+    urls = defaultdict(set)            # (tool, key) -> urls to name in the finding
     for ep in found:
+        key = _shadow_key(ep)
         for t in ep.tools:
-            owners[t.name].add(ep.url)
+            if t is None or not t.name:
+                continue
+            owners[t.name].add(key)
+            urls[(t.name, key)].add(ep.url)
     for ep in found:
+        key = _shadow_key(ep)
         for t in ep.tools:
-            others = owners[t.name] - {ep.url}
-            if others:
-                detail = (f"tool '{t.name}' is also offered by {len(others)} other server(s) "
-                          f"({', '.join(sorted(others))}) - shadowing/override risk")
-                ep.add_finding("tool-shadowing", "tool-shadowing: " + detail)
-                ep.transport_findings.append({"class": "tool-shadowing", "detail": detail})
-                ep.risk_score += 6
-                ep.risk_level = ("critical" if ep.risk_score >= 60 else "high" if ep.risk_score >= 35
-                                 else "medium" if ep.risk_score >= 15 else "low")
+            if t is None or not t.name:
+                continue
+            others = owners[t.name] - {key}
+            if not others:
+                continue
+            other_urls = []
+            for other in sorted(others, key=lambda item: (item[0],) + tuple(str(x) for x in item[1:])):
+                other_urls.extend(sorted(urls[(t.name, other)]))
+            detail = (f"tool '{t.name}' is also offered by {len(others)} other server(s) "
+                      f"({', '.join(other_urls)}) - shadowing/override risk")
+            ep.add_finding("tool-shadowing", "tool-shadowing: " + detail)
+            ep.transport_findings.append({"class": "tool-shadowing", "detail": detail})
+            ep.risk_score += 6
+            ep.risk_level = ("critical" if ep.risk_score >= 60 else "high" if ep.risk_score >= 35
+                             else "medium" if ep.risk_score >= 15 else "low")
 
 
 def _flag_sibling_auth_gaps(found):
@@ -1065,74 +1378,146 @@ def _flag_sibling_auth_gaps(found):
                                 else "medium" if e.risk_score >= 15 else "low")
 
 
+def _job_label(job):
+    kind = job[0]
+    if kind in ("url", "checkurl"):
+        return job[1]
+    if kind == "check":
+        return f"{job[1]}:{job[2]}"
+    return f"{job[4]}://{job[1]}:{job[2]}{job[3]}"
+
+
 def scan(targets, ports, paths=None, schemes=("http",), proxy=None, timeout=8.0,
          concurrency=16, insecure=False, full=False, headers=None, exclude=None,
          retries=2, on_found=None, on_diag=None, auth_probe=False,
          deep=False, read_resources=False, deep_max_bytes=65536, deep_max_resources=50,
-         transport_probe=True):
+         transport_probe=True, max_hosts=DEFAULT_MAX_HOSTS, max_list_pages=DEFAULT_MAX_LIST_PAGES,
+         connect_scan=False, connect_timeout=0.4):
     """Sweep targets. A target may be a bare host, a CIDR block, or a full URL.
 
     Full-URL targets are probed exactly (ports/paths/schemes ignored for them).
     ``exclude`` is a set of hosts to skip. ``on_found(ep)`` fires per discovery.
+
+    Jobs are pulled from a generator into a bounded in-flight window, so a wide
+    CIDR is not expanded into one giant list. Enumeration runs on its own pool.
+    The returned list is sorted by risk, then host, port, and path.
+    ``max_hosts`` (default ``DEFAULT_MAX_HOSTS``; ``0`` disables) raises
+    ``HostLimitError`` before any probe when expansion is larger than that.
+    ``connect_scan`` TCP-connects each host:port and skips closed ports.
     """
-    paths = paths or DEFAULT_PATHS
+    paths = list(paths or DEFAULT_PATHS)
+    schemes = tuple(schemes)
     exclude = set(exclude or ())
+    if max_hosts is None:
+        max_hosts = DEFAULT_MAX_HOSTS
+    workers = max(1, int(concurrency or 1))
+    window = workers * 2
 
-    url_targets = [t for t in targets if _URL_RE.match(t.strip())]
-    host_targets = [t for t in targets if not _URL_RE.match(t.strip())]
-    hosts = [h for h in expand_targets(host_targets) if h not in exclude]
-
-    jobs = []  # each: ("url", full_url) or ("hpp", host, port, path, scheme)
-    for u in url_targets:
-        jobs.append(("url", u))
-    for h in hosts:
-        for p in ports:
-            for path in paths:
-                for sc in schemes:
-                    jobs.append(("hpp", h, p, path, sc))
-
-    def _job_label(job):
-        if job[0] == "url":
-            return job[1]
-        return f"{job[4]}://{job[1]}:{job[2]}{job[3]}"
-
-    def run(job):
+    def safe_probe(job):
+        kind = job[0]
         try:
-            if job[0] == "url":
-                return probe_url(job[1], proxy, timeout, insecure, headers, retries, on_diag)
-            _, h, p, path, sc = job
-            return probe(h, p, path, sc, proxy, timeout, insecure, headers, retries, on_diag)
+            if kind == "check":
+                _, host, port = job
+                if _tcp_open(host, port, connect_timeout):
+                    return ("open", host, port)
+                return []
+            if kind == "checkurl":
+                host, port = _url_host_port(job[1])
+                if not host or port is None or not _tcp_open(host, port, connect_timeout):
+                    return []
+                ep = probe_url(job[1], proxy, timeout, insecure, headers, retries, on_diag)
+                return [ep] if ep else []
+            if kind == "url":
+                ep = probe_url(job[1], proxy, timeout, insecure, headers, retries, on_diag)
+                return [ep] if ep else []
+            _, host, port, path, scheme = job
+            ep = probe(host, port, path, scheme, proxy, timeout, insecure, headers, retries, on_diag)
+            return [ep] if ep else []
         except Exception as ex:
             # One hostile or malformed endpoint must not discard the rest of the sweep.
             if on_diag:
                 on_diag(_job_label(job), None, f"probe error: {type(ex).__name__}")
-            return None
+            return []
 
+    def safe_enum(ep):
+        try:
+            enumerate_endpoint(ep, proxy, timeout, insecure, full, headers, auth_probe,
+                               deep, read_resources, deep_max_bytes, deep_max_resources,
+                               transport_probe, max_list_pages)
+        except Exception as ex:
+            if on_diag:
+                on_diag(getattr(ep, "url", "?"), None, f"enumerate error: {type(ex).__name__}")
+        return ep
+
+    job_iter = iter(iter_probe_jobs(
+        targets, ports, paths, schemes, exclude, connect_scan, max_hosts,
+    ))
+    extra = deque()
+    exhausted = False
     found = []
-    with ThreadPoolExecutor(max_workers=concurrency) as pool:
-        futs = [pool.submit(run, j) for j in jobs]
-        for fut in as_completed(futs):
-            try:
-                ep = fut.result()
-            except Exception as ex:
-                if on_diag:
-                    on_diag("?", None, f"probe error: {type(ex).__name__}")
-                continue
-            if ep is None:
-                continue
-            try:
-                enumerate_endpoint(ep, proxy, timeout, insecure, full, headers, auth_probe,
-                                   deep, read_resources, deep_max_bytes, deep_max_resources,
-                                   transport_probe)
-            except Exception as ex:
-                if on_diag:
-                    on_diag(getattr(ep, "url", "?"), None, f"enumerate error: {type(ex).__name__}")
-            found.append(ep)
-            if on_found:
+
+    def fill(probe_futs, probe_pool):
+        nonlocal exhausted
+        while len(probe_futs) < window:
+            if extra:
+                job = extra.popleft()
+            elif exhausted:
+                break
+            else:
                 try:
-                    on_found(ep)
-                except Exception:
-                    pass
+                    job = next(job_iter)
+                except StopIteration:
+                    exhausted = True
+                    break
+            probe_futs[probe_pool.submit(safe_probe, job)] = job
+
+    with ThreadPoolExecutor(max_workers=workers) as probe_pool, \
+            ThreadPoolExecutor(max_workers=workers) as enum_pool:
+        probe_futs = {}
+        enum_futs = {}
+        fill(probe_futs, probe_pool)
+        while probe_futs or enum_futs:
+            done, _pending = wait(set(probe_futs) | set(enum_futs), return_when=FIRST_COMPLETED)
+            for fut in done:
+                if fut in probe_futs:
+                    probe_futs.pop(fut)
+                    try:
+                        outcome = fut.result()
+                    except Exception as ex:
+                        if on_diag:
+                            on_diag("?", None, f"probe error: {type(ex).__name__}")
+                        continue
+                    if isinstance(outcome, tuple) and outcome and outcome[0] == "open":
+                        _, host, port = outcome
+                        for path in paths:
+                            for scheme in schemes:
+                                extra.append(("hpp", host, port, path, scheme))
+                        continue
+                    for ep in outcome or []:
+                        if ep is None:
+                            continue
+                        enum_futs[enum_pool.submit(safe_enum, ep)] = ep
+                else:
+                    enum_futs.pop(fut)
+                    try:
+                        ep = fut.result()
+                    except Exception as ex:
+                        if on_diag:
+                            on_diag("?", None, f"enumerate error: {type(ex).__name__}")
+                        continue
+                    if ep is None:
+                        continue
+                    found.append(ep)
+                    if on_found:
+                        try:
+                            on_found(ep)
+                        except Exception:
+                            pass
+            # Hold the probe window when enumeration is behind, so a wide open
+            # net cannot queue every endpoint object at once.
+            if len(enum_futs) < workers * 8:
+                fill(probe_futs, probe_pool)
+
     found = dedupe(found)
     _flag_sibling_auth_gaps(found)
     _flag_tool_shadowing(found)
