@@ -185,8 +185,10 @@ Reports **new / removed servers and tools**, **newly-poisoned** descriptions, an
 - **OAuth metadata hygiene**: SSRF targets, bad schemes, shell metacharacters,
   missing issuer, over-broad scopes - and it refuses to fetch a link-local /
   cloud-metadata / private target itself.
-- **Dangerous local configs** (`lint-config`): `sh -c`, `curl|sh`, unpinned
-  `npx -y`/`uvx`, inline-eval interpreters, plaintext secrets.
+- **Dangerous local configs** (`lint-config`): `sh -c`, PowerShell
+  `-Command`/`-EncodedCommand` (any case, including `-enc`), `curl|sh`, unpinned
+  `npx -y`/`--yes`/`uvx`, inline-eval interpreters, plaintext secrets. Reads
+  `mcpServers`, `servers`, `mcp`, and Zed `context_servers`.
 - **Server fingerprint**: name, version, protocol, capabilities, instructions.
 - **No authentication**: `initialize` that succeeds with no credentials.
 - **Auth-gated endpoints**: `401/403` with an MCP/`WWW-Authenticate` signature; with
