@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.1](https://github.com/krishnareddypadala/mcpsweep/compare/v1.1.0...v1.1.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* flag Zed context_servers, npx --yes, and PowerShell inline flags ([061a774](https://github.com/krishnareddypadala/mcpsweep/commit/061a774caa3b3d811f12f1e4855b828fb00e3698)), closes [#14](https://github.com/krishnareddypadala/mcpsweep/issues/14)
+
 ## [1.1.0](https://github.com/krishnareddypadala/mcpsweep/compare/v1.0.1...v1.1.0) (2026-11-29)
 
 
