@@ -4,7 +4,7 @@ Stdlib only. Speaks MCP's Streamable-HTTP JSON-RPC transport (and parses
 SSE-framed responses), the legacy HTTP+SSE transport (GET ``endpoint`` event,
 POST to that URL, responses on the stream), and the ``initialize`` /
 ``server/discover`` handshakes. It then enumerates tools / resources / prompts
-— following ``nextCursor`` — and scores them with lightweight risk heuristics.
+(following ``nextCursor``) and scores them with lightweight risk heuristics.
 
 The scanner is strictly read-only: it never calls ``tools/call``.
 """
@@ -1317,7 +1317,7 @@ def _shadow_key(ep):
     """Identity of one MCP server, ignoring URL path.
 
     The same server mounted at ``/mcp`` and ``/sse`` is one server. A different
-    name, version, host, or port is a different server — the shadowing case.
+    name, version, host, or port is a different server (the shadowing case).
     Unknown names stay per-URL so two unidentified endpoints are not collapsed.
     """
     name = ep.server_name or ""

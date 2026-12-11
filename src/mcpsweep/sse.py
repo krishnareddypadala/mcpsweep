@@ -92,7 +92,7 @@ class LegacySSESession:
 
         A notification (no ``id``) does not wait for a stream event. A request
         returns as soon as the stream delivers that id, or when ``timeout``
-        elapses — whichever comes first.
+        elapses, whichever comes first.
         """
         if not self.message_url or self._closed:
             return _Resp(None, None, 0, {})
