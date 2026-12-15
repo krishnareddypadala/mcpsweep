@@ -104,7 +104,8 @@ def render_console(endpoints, elapsed, violations=None):
     if violations:
         out.append(f"\n{C.WARN}== policy: {len(violations)} violation(s) =={C.Z}")
         for v in violations:
-            out.append(f"  {C.CRIT}![{C.Z} {v['rule']}: {v['detail']} {C.DIM}({v['endpoint']}){C.Z}")
+            out.append(f"  {C.CRIT}![{C.Z} {v['rule']}: {sanitize_text(v['detail'])} "
+                       f"{C.DIM}({sanitize_text(v['endpoint'])}){C.Z}")
     return "\n".join(out)
 
 
@@ -159,7 +160,7 @@ def render_markdown(endpoints, elapsed, scope, violations=None):
     if violations:
         L += ["## Policy violations", "", "| Rule | Detail | Endpoint |", "|---|---|---|"]
         for v in violations:
-            L.append(f"| `{v['rule']}` | {v['detail']} | `{v['endpoint']}` |")
+            L.append(f"| `{v['rule']}` | {sanitize_text(v['detail'])} | `{sanitize_text(v['endpoint'])}` |")
         L.append("")
     return "\n".join(L)
 
@@ -420,7 +421,8 @@ def main(argv=None):
     def diag(url, status, reason):
         if args.verbose and args.format == "text":
             if status is not None or args.verbose >= 2:
-                print(f"  {C.DIM}miss{C.Z} {url}: {reason}", file=sys.stderr)
+                print(f"  {C.DIM}miss{C.Z} {sanitize_text(url)}: {sanitize_text(reason)}",
+                      file=sys.stderr)
 
     t0 = time.time()
     try:
@@ -573,12 +575,13 @@ def lint_config_main(argv):
     R = "\033[1;31m" if color else ""
     C = "\033[1;36m" if color else ""
     Z = "\033[0m" if color else ""
-    results, total = {}, 0
+    results, total, failed = {}, 0, False
     for f in a.files:
         try:
             found = configlint.lint_config(f)
         except Exception as e:
             print(f"error: cannot lint {f}: {e}", file=sys.stderr)
+            failed = True
             continue
         results[f] = found
         total += len(found)
@@ -590,10 +593,11 @@ def lint_config_main(argv):
             if not found:
                 print("  no issues")
             for x in found:
-                print(f"  {R}![{Z} {x['detail']}")
+                print(f"  {R}![{Z} {sanitize_text(x['detail'])}")
     if a.fail_on_findings and total:
         return 4
-    return 0
+    # A file that could not be read or parsed was not checked: never report clean.
+    return 2 if failed else 0
 
 
 if __name__ == "__main__":

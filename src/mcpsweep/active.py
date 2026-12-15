@@ -11,6 +11,7 @@ probes every tool and can therefore trigger writes.
 from __future__ import annotations
 
 import json
+import re
 
 from .scanner import (
     DEFAULT_MAX_LIST_PAGES, _init_payload, _list_pages, _modern_headers, make_post_rpc,
@@ -20,15 +21,44 @@ from .deep import SECRET_RE, PII_RE
 READ_HINTS = ("get", "list", "read", "lookup", "fetch", "show", "find", "search",
               "describe", "summary", "balance", "customer", "account", "view")
 UNSAFE_TAGS = {"write", "rce", "exec", "money", "destructive", "state-change"}
+# Verbs that change state. One of these anywhere in a tool name keeps it out of
+# the safe-read tier, even next to a read word (``close_account``).
+MUTATING_WORDS = frozenset((
+    "activate", "add", "approve", "archive", "assign", "ban", "cancel", "charge", "clear",
+    "close", "copy", "create", "deactivate", "delete", "deploy", "destroy", "disable", "drop",
+    "edit", "enable", "erase", "exec", "execute", "flush", "forget", "grant", "insert", "invite",
+    "kill", "lock", "mark", "merge", "modify", "move", "patch", "pay", "post", "publish", "purge",
+    "put", "refund", "register", "reject", "remove", "rename", "reset", "restart", "revoke",
+    "run", "send", "set", "start", "stop", "submit", "suspend", "terminate", "transfer",
+    "truncate", "unlock", "update", "upload", "wipe", "withdraw", "write",
+))
 ID_HINTS = ("id", "acno", "account", "user", "uid", "customer", "index",
             "num", "number", "key")
 
 
-def is_safe_read(name, tags):
-    low = name.lower()
+def _name_tokens(name):
+    """``getUserByID`` / ``get_user-by.id`` -> ``["get", "user", "by", "id"]``."""
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name or "")
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
+    return [t for t in re.split(r"[^a-z0-9]+", spaced.lower()) if t]
+
+
+def is_safe_read(name, tags, annotations=None):
+    """True when Tier 1 may call the tool.
+
+    Read and mutating words are matched as whole name tokens. A substring test
+    called ``forget_user`` (contains "get") and ``reset_account``. A server that
+    itself declares the tool destructive or not read-only is believed.
+    """
     if set(tags) & UNSAFE_TAGS:
         return False
-    return any(h in low for h in READ_HINTS)
+    if isinstance(annotations, dict) and (
+            annotations.get("destructiveHint") is True or annotations.get("readOnlyHint") is False):
+        return False
+    tokens = _name_tokens(name)
+    if MUTATING_WORDS.intersection(tokens):
+        return False
+    return any(t == h or t == h + "s" for t in tokens for h in READ_HINTS)
 
 
 def _benign(spec):
@@ -57,20 +87,24 @@ def _call(rpc, tool, args, extra_headers, audit, url):
     payload = {"jsonrpc": "2.0", "id": 77, "method": "tools/call",
                "params": {"name": tool, "arguments": args}}
     text = ""
+    is_error = False
     try:
         resp = rpc(payload, extra_headers=extra_headers)
     except Exception:
         resp = None
     body = resp.body if resp else None
     if isinstance(body, dict):
-        for c in (body.get("result", {}) or {}).get("content", []) or []:
+        result = body.get("result", {}) or {}
+        # A tool-level failure arrives as a normal result with isError=true.
+        is_error = bool(result.get("isError")) or bool(body.get("error"))
+        for c in result.get("content", []) or []:
             if isinstance(c, dict) and c.get("type") == "text":
                 text += c.get("text", "")
         if body.get("error"):
-            text = "ERROR:" + json.dumps(body["error"])[:200]
+            text = json.dumps(body["error"])[:200]
     if audit is not None:
         audit.append({"endpoint": url, "tool": tool, "arguments": args, "response": text[:2000]})
-    return text
+    return text, is_error
 
 
 def _run_calls(ep, rpc, tools, tier, max_calls, dry_run, audit, modern):
@@ -82,7 +116,7 @@ def _run_calls(ep, rpc, tools, tier, max_calls, dry_run, audit, modern):
             continue
         name = t.get("name", "")
         tags = next((ti.tags for ti in ep.tools if ti.name == name), [])
-        if tier < 2 and not is_safe_read(name, tags):
+        if tier < 2 and not is_safe_read(name, tags, t.get("annotations")):
             continue
         schema = t.get("inputSchema") or {}
         props = schema.get("properties") or {}
@@ -112,9 +146,10 @@ def _run_calls(ep, rpc, tools, tier, max_calls, dry_run, audit, modern):
             extra = _modern_headers("tools/call", name) if modern else None
             responses.append(_call(rpc, name, args, extra, audit, ep.url))
 
-        ok = [r for r in responses if r and not r.startswith("ERROR:")]
-        # BOLA: distinct non-error records across ids, no auth
-        if idp and len({r for r in ok}) >= 2:
+        ok = [r for r, is_error in responses if r and not is_error]
+        # BOLA: distinct non-error records across ids, no auth. With accepted
+        # credentials, reading several records may be entirely authorized.
+        if idp and not ep.authenticated and len(set(ok)) >= 2:
             confirmed += 1
             ev = " | ".join(r[:80] for r in ok[:2])
             ep.active_findings.append({"tool": name, "class": "bola",
@@ -122,8 +157,8 @@ def _run_calls(ep, rpc, tools, tier, max_calls, dry_run, audit, modern):
                                        "evidence": ev})
             ep.add_finding("active-bola",
                            f"ACTIVE: confirmed BOLA/IDOR via {name}({idp}) - returns different records unauthenticated")
-        # secret/PII exposure in real output
-        for r in ok:
+        # secret/PII exposure in real output (error text can leak too)
+        for r, _is_error in responses:
             if SECRET_RE.search(r) or PII_RE.search(r):
                 confirmed += 1
                 ep.active_findings.append({"tool": name, "class": "secret-exposure",
