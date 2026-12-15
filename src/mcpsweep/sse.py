@@ -31,6 +31,16 @@ def _session_from_url(url):
     return None
 
 
+def _origin(url):
+    u = urllib.parse.urlparse(url)
+    scheme = u.scheme.lower()
+    try:
+        port = u.port
+    except ValueError:
+        return None
+    return scheme, (u.hostname or "").lower(), port or (443 if scheme == "https" else 80)
+
+
 def _resp_matches(resp, rid):
     body = getattr(resp, "body", None)
     if not isinstance(body, dict):
@@ -81,7 +91,12 @@ class LegacySSESession:
                 break
             data = (ev.get("data") or "").strip()
             if ev.get("event") == "endpoint" and data:
-                self.message_url = urllib.parse.urljoin(self.url, data)
+                target = urllib.parse.urljoin(self.url, data)
+                # The server picks this URL. Off-origin would let it aim our
+                # POSTs, and any credential headers, at a third party.
+                if _origin(target) != _origin(self.url):
+                    break
+                self.message_url = target
                 self.session_id = _session_from_url(self.message_url)
                 return True
         self.close()

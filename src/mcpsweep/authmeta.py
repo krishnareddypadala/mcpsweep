@@ -19,6 +19,16 @@ import urllib.request
 _SHELL_META_RE = re.compile(r"[;&|`$><]|\$\(|\|\||&&")
 
 
+def _is_loopback(host):
+    h = (host or "").strip("[]").lower()
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
 def _unsafe_target(url, self_host=None):
     """True if a URL points somewhere a scanner must NOT fetch: a non-http(s)
     scheme, or a host that resolves to a link-local / cloud-metadata address, or
@@ -54,10 +64,12 @@ def _unsafe_target(url, self_host=None):
         except Exception:
             return None   # can't resolve; treat as external (don't over-flag)
     for ip in cand:
-        # loopback is NOT flagged: localhost MCP servers are the normal case and
-        # the scanner targets them constantly.
+        # Loopback is normal for a localhost MCP server. A remote server that
+        # points the scanner at the scanner's own loopback is SSRF.
         if ip.is_loopback:
-            continue
+            if is_self or not self_host or _is_loopback(self_host):
+                continue
+            return f"points a remote server's scanner at loopback ({ip})"
         # link-local / cloud-metadata is the real SSRF signal (CVE-2026-51994):
         # always flagged, even for a self-reference.
         if (ip.is_link_local or ip.is_reserved or ip.is_multicast
@@ -70,12 +82,26 @@ def _unsafe_target(url, self_host=None):
     return None
 
 
-def _get_json(url, proxy, timeout, insecure):
-    if not url:
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """Apply the same target check to every redirect hop."""
+
+    def __init__(self, self_host):
+        self.self_host = self_host
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if _unsafe_target(newurl, self.self_host):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _get_json(url, proxy, timeout, insecure, self_host=None):
+    # The URL is chosen by the scanned server. Check it BEFORE opening: urllib
+    # also speaks file:, ftp: and data:.
+    if not url or _unsafe_target(url, self_host):
         return None
     req = urllib.request.Request(url, method="GET")
     req.add_header("Accept", "application/json")
-    handlers = []
+    handlers = [_SafeRedirect(self_host)]
     if proxy:
         handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
     if insecure:
@@ -105,7 +131,14 @@ def probe_auth(base_url, www, proxy=None, timeout=8.0, insecure=False):
     self_host = urllib.parse.urlparse(base_url).hostname
 
     rm_url = _resource_metadata_url(base_url, www)
-    rm = _get_json(rm_url, proxy, timeout, insecure)
+    bad = _unsafe_target(rm_url, self_host)
+    if bad:
+        # Report it (CVE-2026-51994 class) and never request it.
+        finding = f"resource_metadata URL unsafe to follow - {bad}"
+        out.update(status="misconfig", resource_metadata=rm_url,
+                   hygiene=[finding], issues=[finding])
+        return out
+    rm = _get_json(rm_url, proxy, timeout, insecure, self_host)
     if not isinstance(rm, dict):
         return out                                       # auth required, no discovery
     out["resource_metadata"] = rm_url
@@ -118,11 +151,6 @@ def probe_auth(base_url, www, proxy=None, timeout=8.0, insecure=False):
     as_ok = False
     hygiene = []
 
-    # hygiene: the resource_metadata URL itself (CVE-2026-51994 SSRF class)
-    bad = _unsafe_target(rm_url, self_host)
-    if bad:
-        hygiene.append(f"resource_metadata URL unsafe to follow - {bad}")
-
     for issuer in servers[:3]:
         base = issuer.rstrip("/")
         # NEVER fetch a link-local/metadata issuer, or a different internal host -
@@ -131,8 +159,10 @@ def probe_auth(base_url, www, proxy=None, timeout=8.0, insecure=False):
         if bad:
             hygiene.append(f"authorization server {base!r} - {bad}")
             continue
-        md = (_get_json(base + "/.well-known/oauth-authorization-server", proxy, timeout, insecure)
-              or _get_json(base + "/.well-known/openid-configuration", proxy, timeout, insecure))
+        md = (_get_json(base + "/.well-known/oauth-authorization-server", proxy, timeout,
+                        insecure, self_host)
+              or _get_json(base + "/.well-known/openid-configuration", proxy, timeout,
+                           insecure, self_host))
         if isinstance(md, dict):
             as_ok = True
             endpoints = {"authorize": md.get("authorization_endpoint"),
