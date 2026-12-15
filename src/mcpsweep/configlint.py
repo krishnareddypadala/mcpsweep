@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.parse
 
 _SECRET_KEY_RE = re.compile(r"(?i)(token|secret|password|passwd|api[_-]?key|apikey|"
                             r"access[_-]?key|private[_-]?key|client[_-]?secret)")
@@ -110,6 +111,51 @@ def _inline_flag(base, args):
     return None
 
 
+def _package_specs(args, spec_flags, value_flags=()):
+    """Package specs a runner will install: the values of ``spec_flags``, else
+    the first positional. Later positionals are arguments to the package."""
+    named, positional = [], None
+    tokens = iter(str(a) for a in (args or []))
+    for token in tokens:
+        flag, eq, value = token.partition("=")
+        if flag in spec_flags:
+            named.append(value if eq else next(tokens, ""))
+        elif flag in value_flags:
+            if not eq:
+                next(tokens, None)
+        elif token.startswith("-"):
+            continue
+        else:
+            positional = token
+            break
+    if named:
+        return [p for p in named if p]
+    return [positional] if positional else []
+
+
+def _is_pinned(spec):
+    if "==" in spec:
+        return True
+    _, at, version = spec.lstrip("@").rpartition("@")
+    return bool(at) and version.lower() not in ("", "latest")
+
+
+_UV_VALUE_FLAGS = ("--python", "-p", "--directory", "--project", "--index", "--index-url")
+
+
+def _uv_specs(base, args):
+    """Remote packages a ``uvx`` / ``uv`` launch pulls. ``uv run script`` is local."""
+    tokens = [str(a) for a in (args or [])]
+    if base == "uvx":
+        return _package_specs(tokens, ("--from",), _UV_VALUE_FLAGS)
+    for i in range(len(tokens) - 1):
+        if tokens[i] == "tool" and tokens[i + 1] == "run":
+            return _package_specs(tokens[i + 2:], ("--from",), _UV_VALUE_FLAGS)
+    return [value if eq else (tokens[i + 1] if i + 1 < len(tokens) else "")
+            for i, token in enumerate(tokens)
+            for flag, eq, value in (token.partition("="),) if flag == "--with"]
+
+
 def _lint_command(name, command, args):
     out = []
     argv = ([command] if isinstance(command, str) and command else []) + [str(a) for a in (args or [])]
@@ -125,17 +171,17 @@ def _lint_command(name, command, args):
     if re.search(r"(curl|wget)\b", low) and re.search(r"\|\s*(sh|bash)", low):
         out.append(("config-lint", f"{name}: pipes a download straight into a shell (curl|sh)"))
     if base in ("npx", "npx.cmd") and any(a in _NPX_YES for a in (args or [])):
-        pkgs = [a for a in (args or []) if not a.startswith("-")]
-        unpinned = [p for p in pkgs if "@" not in p.lstrip("@").replace("/", "")]
+        pkgs = _package_specs(args, ("-p", "--package"))
+        unpinned = [p for p in pkgs if not _is_pinned(p)]
         if unpinned:
             yes = next(a for a in args if a in _NPX_YES)
             out.append(("config-lint", f"{name}: `npx {yes}` runs an UNPINNED package "
                                        f"({', '.join(unpinned)}) - supply-chain / typosquat risk"))
-    if base in ("uvx", "uv") and not re.search(r"==|@", joined):
-        pkgs = [a for a in (args or []) if not a.startswith("-")]
-        if pkgs:
+    if base in ("uvx", "uv"):
+        unpinned = [p for p in _uv_specs(base, args) if p and not _is_pinned(p)]
+        if unpinned:
             out.append(("config-lint", f"{name}: `{base}` runs an unpinned package "
-                                       f"({pkgs[0]}) - supply-chain risk"))
+                                       f"({unpinned[0]}) - supply-chain risk"))
     if any(a in ("-e", "--eval", "-c", "--exec") for a in (args or [])) and base in (
             "node", "python", "python3", "deno", "ruby", "perl"):
         out.append(("config-lint", f"{name}: interpreter runs inline code "
@@ -156,6 +202,15 @@ def _lint_env(name, env):
     return out
 
 
+def _is_local_url(url):
+    """Exact hostname check: ``localhost.example.com`` is not localhost."""
+    try:
+        host = urllib.parse.urlparse(url).hostname
+    except ValueError:
+        return False
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
 def lint_config(path):
     """Return a list of {server, class, detail} findings for one config file."""
     with open(path, encoding="utf-8") as fh:
@@ -168,8 +223,7 @@ def lint_config(path):
         for cls, detail in _lint_env(name, env):
             findings.append({"server": name, "class": cls, "detail": detail})
         url = entry.get("url") or entry.get("serverUrl") or ""
-        if isinstance(url, str) and url.startswith("http://") and \
-                not re.search(r"://(localhost|127\.0\.0\.1)", url):
+        if isinstance(url, str) and url.startswith("http://") and not _is_local_url(url):
             findings.append({"server": name, "class": "config-lint",
                              "detail": f"{name}: plaintext http:// remote MCP URL "
                                        f"(credentials/traffic exposed): {url}"})

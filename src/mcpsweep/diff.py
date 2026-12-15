@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 
+from .scanner import sanitize_text
+
 
 def _load(path):
     with open(path, encoding="utf-8") as fh:
@@ -64,19 +66,19 @@ def render_diff_text(d, color=True):
     Z = "\033[0m" if color else ""
     out = [f"{C}== drift: {d['old']} -> {d['new']} =={Z}"]
     for u in d["added"]:
-        out.append(f"  {G}+ NEW server{Z} {u}")
+        out.append(f"  {G}+ NEW server{Z} {sanitize_text(u)}")
     for u in d["removed"]:
-        out.append(f"  {R}- server gone{Z} {u}")
+        out.append(f"  {R}- server gone{Z} {sanitize_text(u)}")
     for c in d["changed"]:
-        out.append(f"  {Y}~ {c['url']}{Z}")
+        out.append(f"  {Y}~ {sanitize_text(c['url'])}{Z}")
         for t in c["tools_added"]:
-            out.append(f"      {G}+ tool{Z} {t}")
+            out.append(f"      {G}+ tool{Z} {sanitize_text(t)}")
         for t in c["tools_removed"]:
-            out.append(f"      {R}- tool{Z} {t}")
+            out.append(f"      {R}- tool{Z} {sanitize_text(t)}")
         for t in c["newly_poisoned"]:
-            out.append(f"      {R}! now POISONED{Z} {t}")
+            out.append(f"      {R}! now POISONED{Z} {sanitize_text(t)}")
         for t in c.get("rug_pulled", []):
-            out.append(f"      {R}! RUG-PULL (definition changed){Z} {t}")
+            out.append(f"      {R}! RUG-PULL (definition changed){Z} {sanitize_text(t)}")
         if c["risk_changed"]:
             out.append(f"      {Y}~ risk {c['risk_from']} -> {c['risk_to']}{Z}")
     if not (d["added"] or d["removed"] or d["changed"]):
