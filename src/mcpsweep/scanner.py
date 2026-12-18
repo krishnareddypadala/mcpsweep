@@ -263,8 +263,30 @@ class MCPEndpoint:
 
 # --- low-level transport -----------------------------------------------------
 
+class _CredentialSafeRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib copies request headers onto a redirect. When the redirect leaves
+    the origin, keep only the harmless ones so that the operator's credentials
+    are not handed to a host the scanned server picked."""
+
+    _KEEP = ("accept", "content-type", "user-agent")
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _url_origin(req.full_url) != _url_origin(new.full_url):
+            for store in (new.headers, new.unredirected_hdrs):
+                for name in [n for n in store if n.lower() not in self._KEEP]:
+                    del store[name]
+        return new
+
+
+def _url_origin(url):
+    u = urllib.parse.urlparse(url)
+    default = 443 if u.scheme.lower() == "https" else 80
+    return u.scheme.lower(), (u.hostname or "").lower(), u.port or default
+
+
 def _build_opener(proxy, insecure):
-    handlers = []
+    handlers = [_CredentialSafeRedirect()]
     if proxy:
         handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
     if insecure:

@@ -1,10 +1,12 @@
 """URLs chosen by a scanned server must be checked before the scanner uses them."""
 import json
 import threading
+import urllib.request
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from mcpsweep import authmeta
+from mcpsweep.scanner import _build_opener
 from mcpsweep.sse import LegacySSESession
 
 
@@ -74,3 +76,25 @@ def test_sse_endpoint_must_be_same_origin():
             assert sess.message_url is None
         finally:
             sess.close()
+
+
+def test_credentials_are_dropped_on_cross_origin_redirect():
+    seen = []
+
+    def sink(h):
+        seen.append(dict(h.headers))
+        h.send_response(200)
+        h.end_headers()
+
+    with _server(sink) as other:
+        def bounce(h):
+            h.send_response(302)
+            h.send_header("Location", other + "/x")
+            h.end_headers()
+
+        with _server(bounce) as base:
+            req = urllib.request.Request(base + "/r", headers={
+                "Authorization": "Bearer secret", "X-API-Key": "k", "Accept": "application/json"})
+            _build_opener(None, False).open(req, timeout=3).close()
+    names = {n.lower() for n in seen[0]}
+    assert "authorization" not in names and "x-api-key" not in names and "accept" in names
