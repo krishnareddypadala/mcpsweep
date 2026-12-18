@@ -22,7 +22,7 @@ import urllib.error
 import urllib.request
 
 from .scanner import (_build_opener, _discover_payload, _init_payload,
-                      _merge_headers, _modern_headers, _parse_body,
+                      _merge_headers, _modern_headers, _parse_body, _with_modern_meta,
                       _read_bounded, DEFAULT_MAX_BODY)
 
 _EVIL_HOST = "mcpsweep-rebind.example"
@@ -181,8 +181,8 @@ def probe_transport(ep, proxy=None, timeout=8.0, insecure=False, headers=None):
         if ep.protocol_era == "modern":
             th = _merge_headers(th, _modern_headers("tasks/list"))
         status, h, raw = _raw(ep.url, "POST", proxy, timeout, insecure, th,
-                              data=_json.dumps({"jsonrpc": "2.0", "id": 7,
-                                                "method": "tasks/list", "params": {}}).encode())
+                              data=_json.dumps(_with_modern_meta({"jsonrpc": "2.0", "id": 7,
+                                                "method": "tasks/list", "params": {}}, th)).encode())
         if status is not None and status < 400:
             body = _parse_body(raw, h.get("content-type", ""))
             tasks = isinstance(body, dict) and (body.get("result") or {}).get("tasks")
