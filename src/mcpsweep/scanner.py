@@ -456,6 +456,11 @@ def _fingerprint(url, host, port, path, scheme, proxy, timeout, insecure,
     except Exception as ex:
         if on_diag:
             on_diag(url, None, f"connection error: {type(ex).__name__}")
+        # A legacy SSE mount may refuse the POST and close before reading the
+        # body, which surfaces as a reset (WinError 10053) rather than a 405.
+        if "sse" in (path or "").lower():
+            return _probe_legacy_sse(url, host, port, path, scheme, proxy, timeout,
+                                     insecure, headers)
         return None
     ep = _endpoint_from_init(url, host, port, path, scheme, r_init, _sent_credentials(headers))
     if ep is not None:
@@ -471,6 +476,9 @@ def _fingerprint(url, host, port, path, scheme, proxy, timeout, insecure,
     except Exception as ex:
         if on_diag:
             on_diag(url, None, f"connection error: {type(ex).__name__}")
+        if "sse" in (path or "").lower():  # same reset as above, on the second POST
+            return _probe_legacy_sse(url, host, port, path, scheme, proxy, timeout,
+                                     insecure, headers)
         return None
     ep = _endpoint_from_discover(url, host, port, path, scheme, r_disc, _sent_credentials(headers))
     if ep is not None:

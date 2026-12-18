@@ -27,3 +27,27 @@ def test_bare_bearer_challenge_is_not_mcp():
 def test_capabilities_alone_is_not_a_modern_server():
     reply = sc._Resp({"jsonrpc": "2.0", "id": 1, "result": {"capabilities": {"hoverProvider": True}}}, None, 200)
     assert sc._endpoint_from_discover("http://h:1/mcp", "h", 1, "/mcp", "http", reply, False) is None
+
+
+def test_reset_post_on_sse_path_still_tries_legacy_sse(monkeypatch):
+    def reset(*a, **k):
+        raise ConnectionAbortedError(10053, "aborted")
+    tried = []
+    monkeypatch.setattr(sc, "_rpc_retry", reset)
+    monkeypatch.setattr(sc, "_probe_legacy_sse", lambda url, *a: tried.append(url))
+    sc.probe("127.0.0.1", 1, "/sse")
+    sc.probe("127.0.0.1", 1, "/mcp")
+    assert len(tried) == 1 and tried[0].endswith("/sse")
+
+
+def test_reset_on_discover_post_still_tries_legacy_sse(monkeypatch):
+    calls, tried = [], []
+    def flaky(url, payload, *a, **k):
+        calls.append(payload["method"])
+        if payload["method"] == "server/discover":
+            raise ConnectionAbortedError(10053, "aborted")
+        return sc._Resp(None, None, 405)
+    monkeypatch.setattr(sc, "_rpc_retry", flaky)
+    monkeypatch.setattr(sc, "_probe_legacy_sse", lambda url, *a: tried.append(url))
+    sc.probe("127.0.0.1", 1, "/sse")
+    assert calls == ["initialize", "server/discover"] and len(tried) == 1
