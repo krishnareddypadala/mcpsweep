@@ -312,7 +312,7 @@ def _rpc(url, payload, proxy=None, timeout=8.0, session=None, insecure=False, he
     peer is not drained past the cap.
     """
     limit = DEFAULT_MAX_BODY if max_bytes is None else max_bytes
-    data = json.dumps(payload).encode()
+    data = json.dumps(_with_modern_meta(payload, headers)).encode()
     req = urllib.request.Request(url, data=data, method="POST")
     req.add_header("Content-Type", "application/json")
     req.add_header("Accept", "application/json, text/event-stream")
@@ -380,13 +380,32 @@ def _discover_payload():
     """Modern (spec 2026-07-28) stateless fingerprint. Servers MUST implement it."""
     return {
         "jsonrpc": "2.0", "id": 1, "method": "server/discover",
-        "params": {"_meta": {_DISCOVER_PROTOVER_KEY: MODERN_PROTOCOL}},
+        "params": {"_meta": _modern_meta()},
     }
+
+
+def _modern_meta():
+    """Per-request envelope that spec 2026-07-28 servers require in ``params._meta``."""
+    from . import __version__  # local import avoids a package-init cycle
+    return {
+        _DISCOVER_PROTOVER_KEY: MODERN_PROTOCOL,
+        "io.modelcontextprotocol/clientInfo": {"name": "mcpsweep", "version": __version__},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+
+
+def _with_modern_meta(payload, headers):
+    """Add the envelope to any request sent with the modern ``Mcp-Method`` header."""
+    if not headers or "Mcp-Method" not in headers:
+        return payload
+    params = dict(payload.get("params") or {})
+    params["_meta"] = dict(_modern_meta(), **(params.get("_meta") or {}))
+    return dict(payload, params=params)
 
 
 def _modern_headers(method, name=""):
     """Required MCP request headers on modern Streamable-HTTP POSTs (spec 2026-07-28)."""
-    h = {"Mcp-Method": method}
+    h = {"Mcp-Method": method, "MCP-Protocol-Version": MODERN_PROTOCOL}
     if name:
         h["Mcp-Name"] = name
     return h
@@ -437,6 +456,11 @@ def _fingerprint(url, host, port, path, scheme, proxy, timeout, insecure,
     except Exception as ex:
         if on_diag:
             on_diag(url, None, f"connection error: {type(ex).__name__}")
+        # A legacy SSE mount may refuse the POST and close before reading the
+        # body, which surfaces as a reset (WinError 10053) rather than a 405.
+        if "sse" in (path or "").lower():
+            return _probe_legacy_sse(url, host, port, path, scheme, proxy, timeout,
+                                     insecure, headers)
         return None
     ep = _endpoint_from_init(url, host, port, path, scheme, r_init, _sent_credentials(headers))
     if ep is not None:
@@ -452,6 +476,9 @@ def _fingerprint(url, host, port, path, scheme, proxy, timeout, insecure,
     except Exception as ex:
         if on_diag:
             on_diag(url, None, f"connection error: {type(ex).__name__}")
+        if "sse" in (path or "").lower():  # same reset as above, on the second POST
+            return _probe_legacy_sse(url, host, port, path, scheme, proxy, timeout,
+                                     insecure, headers)
         return None
     ep = _endpoint_from_discover(url, host, port, path, scheme, r_disc, _sent_credentials(headers))
     if ep is not None:
@@ -538,21 +565,19 @@ def _tag_dual_era(ep, url, proxy, timeout, insecure, headers, retries):
 
 
 def _mcp_auth_signal(www, inner):
-    """True when a 401/403 looks like MCP, not a generic web login.
+    """True when a 401/403 looks like MCP, not a generic protected web service.
 
-    A router Basic-auth page sends ``WWW-Authenticate`` and used to be reported
-    as an MCP endpoint. Require a Bearer/resource_metadata challenge or a
-    JSON-RPC body.
+    Bearer authentication is used by many APIs, so a bare ``Bearer`` challenge is
+    not enough. Require RFC 9728 ``resource_metadata`` or a JSON-RPC body.
     """
-    www = www or ""
-    if re.search(r"\bbearer\b", www, re.I) or re.search(r"resource_metadata", www, re.I):
+    if re.search(r"resource_metadata", www or "", re.I):
         return True
     if not isinstance(inner, dict):
         return False
     if "jsonrpc" in inner:
         return True
     err = inner.get("error")
-    return isinstance(err, dict) and ("code" in err or "message" in err)
+    return isinstance(err, dict) and isinstance(err.get("code"), int)
 
 
 def _server_identity(si):
@@ -657,9 +682,9 @@ def _endpoint_from_discover(url, host, port, path, scheme, r, sent_auth):
     if not isinstance(body, dict):
         return None
     result = body.get("result")
-    # a modern server/discover result advertises versions/capabilities statelessly
+    # a modern server/discover result; ``capabilities`` alone is not MCP (LSP uses it too)
     if not isinstance(result, dict) or not (
-            "supportedVersions" in result or "resultType" in result or "capabilities" in result):
+            "supportedVersions" in result or "resultType" in result):
         return None
 
     meta = result.get("_meta") if isinstance(result.get("_meta"), dict) else {}
