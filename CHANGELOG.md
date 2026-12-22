@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.1.1](https://github.com/krishnareddypadala/mcpsweep/compare/v1.1.0...v1.1.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* check server-chosen URLs before the scanner requests them ([cec2457](https://github.com/krishnareddypadala/mcpsweep/commit/cec245728e1fba239bf5a5b06065882106b841a1))
+* do not carry request headers across a cross-origin redirect ([43db1c6](https://github.com/krishnareddypadala/mcpsweep/commit/43db1c6ede5ed5dfd519ff6de5378e5f3cec97c5))
+* flag Zed context_servers, npx --yes, and PowerShell inline flags ([061a774](https://github.com/krishnareddypadala/mcpsweep/commit/061a774caa3b3d811f12f1e4855b828fb00e3698)), closes [#14](https://github.com/krishnareddypadala/mcpsweep/issues/14)
+* interoperate with modern MCP servers and tighten identification ([4308b13](https://github.com/krishnareddypadala/mcpsweep/commit/4308b13cdf6d1979a5bd6f45890d6dc41c83650e))
+* interoperate with modern MCP servers and tighten identification ([dc091a9](https://github.com/krishnareddypadala/mcpsweep/commit/dc091a939bf43607b2d96aa43b277c889e2d2e2a))
+* still try legacy SSE when a POST to an SSE mount is reset ([e1648c2](https://github.com/krishnareddypadala/mcpsweep/commit/e1648c2ce4fc80ecbad8982b07f952534c10185f))
+
 ## [1.1.0](https://github.com/krishnareddypadala/mcpsweep/compare/v1.0.1...v1.1.0) (2026-11-29)
 
 
