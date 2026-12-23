@@ -447,7 +447,9 @@ def probe(host, port, path, scheme="http", proxy=None, timeout=8.0,
     NOT yield a confirmed endpoint, so verbose callers can explain a miss.
     ``status`` is None for connection-level failures.
     """
-    url = f"{scheme}://{host}:{port}{path}"
+    # An IPv6 literal must be bracketed in a URL authority (RFC 3986).
+    netloc = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    url = f"{scheme}://{netloc}:{port}{path}"
     return _fingerprint(url, host, port, path, scheme, proxy, timeout,
                         insecure, headers, retries, on_diag)
 

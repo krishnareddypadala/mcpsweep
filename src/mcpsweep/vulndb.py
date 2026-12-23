@@ -30,7 +30,7 @@ def _norm_name(name):
     """Lowercase, drop an npm scope, collapse to a comparable token."""
     n = (name or "").lower().strip()
     n = re.sub(r"^@[^/]+/", "", n)          # @scope/pkg -> pkg
-    return n
+    return re.sub(r"[\s_]+", "-", n)         # "MCP Inspector" -> mcp-inspector
 
 
 def _ver_tuple(v):
@@ -62,13 +62,18 @@ def _match_constraint(version, constraint):
 
 
 def _names_match(server_name, adv):
+    """Whole-name match against the advisory name and aliases.
+
+    Suffix matching reported ``home-inspector`` as MCP Inspector and any
+    ``*filesystem`` server as the reference filesystem server.
+    """
     sn = _norm_name(server_name)
     if not sn or sn in ("?", "(auth required)"):
         return False
     candidates = [adv.get("name", "")] + list(adv.get("aliases", []))
     for c in candidates:
         cn = _norm_name(c)
-        if cn and (sn == cn or sn.endswith(cn) or cn in sn.split()):
+        if cn and sn == cn:
             return True
     return False
 
